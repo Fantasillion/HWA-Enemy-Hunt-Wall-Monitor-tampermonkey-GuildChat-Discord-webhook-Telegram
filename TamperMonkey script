@@ -1,0 +1,5195 @@
+
+// ==UserScript==
+// @name         HWA - Standalone Guild Wall Monitor
+// @namespace    hwa.worldmap.wallmonitor
+// @version      0.2.1
+// @description  Standalone passive wall monitor, targeted refresh, full-map recovery, EN/RU
+// @match        https://hero-wars-alliance.com/*
+// @match        https://*.hero-wars-alliance.com/*
+// @run-at       document-start
+// @grant        none
+// ==/UserScript==
+
+(() => {
+    'use strict';
+
+    const VERSION = '0.2.1';
+    const MAX_HP = 10000;
+
+    const SETTINGS_KEY = 'hwa_wall_settings_v020';
+    const DATABASE_KEY = 'hwa_wall_database_v020';
+    const TEMPLATE_KEY = 'hwa_coordinate_templates_v065';
+    const DIRECTORY_KEY = 'hwa_guild_directory_v110';
+    const LANGUAGE_KEY = 'hwa_wall_language_v020';
+
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const now = () => new Date().toISOString();
+    const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+    const norm = v => String(v ?? '').trim().normalize('NFKC').toLowerCase();
+    const keyOf = (x, y) => `${x},${y}`;
+
+    function load(key, fallback) {
+        try {
+            return JSON.parse(localStorage.getItem(key)) ?? fallback;
+        } catch {
+            return fallback;
+        }
+    }
+
+    function store(key, value) {
+        try {
+            localStorage.setItem(key, JSON.stringify(value));
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    // ========================================
+    // SETTINGS AND MIGRATION
+    // ========================================
+
+    const oldWall = load('hwa_wall_settings_v010', {});
+    const oldScanner = load('hwa_scanner_settings_v090', {});
+
+    const DEFAULTS = {
+        interval: 2,
+        critical: 25,
+        staleMinutes: 5,
+
+        recovery: true,
+        recoveryCooldown: 15,
+
+        historyLimit: 50,
+        networkWait: 400,
+        networkQuiet: 75,
+        networkTimeout: 5000,
+
+        watchlist: [],
+
+        left: 24,
+        right: 75,
+        top: 21,
+        bottom: 60,
+        padding: 20,
+
+        diagonalRatio: 1.53,
+        horizontalGain: 0.0368,
+
+        navigationMultiplier: 5,
+        navigationStep: 210,
+        navigationX: 1600,
+
+        scanningMultiplier: 1,
+        scanStep: 65,
+        rowSpacing: 200,
+
+        steeringGain: 0.85,
+        maximumCorrection: 35,
+
+        dragSteps: 12,
+        moveDelay: 2.6,
+        hoverDelay: 20,
+        pressDelay: 17,
+        releaseDelay: 17,
+        settleDelay: 20,
+
+        zoomIn: 45,
+        zoomOut: 37,
+        wheelDelay: 20,
+        zoomSettle: 200,
+
+        captureFPS: 15,
+        frameTimeout: 2000,
+
+        cropX: 47,
+        cropY: 77.2,
+        cropWidth: 8,
+        cropHeight: 2.8,
+
+        scale: 3,
+        threshold: 180,
+
+        templateWidth: 20,
+        templateHeight: 32,
+        maxTemplatesPerDigit: 8,
+
+        minSimilarity: 0.80,
+        minMargin: 0.035,
+
+        coordinateRetries: 5,
+        coordinateTolerance: 3,
+
+        lowX: 65,
+        highX: 950,
+        lowY: 65,
+        highY: 950,
+
+        chunkSize: 50,
+        minChunkX: 0,
+        maxChunkX: 19,
+        minChunkY: 0,
+        maxChunkY: 19,
+
+        verifiedMapId: null,
+
+        showSafeArea: false,
+        showDragPath: false
+    };
+
+    const imported = {};
+
+    for (const key of [
+        'left', 'right', 'top', 'bottom', 'padding',
+        'diagonalRatio', 'horizontalGain',
+        'dragSteps', 'moveDelay', 'hoverDelay',
+        'pressDelay', 'releaseDelay',
+        'cropX', 'cropY', 'cropWidth', 'cropHeight',
+        'scale', 'threshold', 'minSimilarity', 'minMargin',
+        'minChunkX', 'maxChunkX', 'minChunkY', 'maxChunkY',
+        'chunkSize'
+    ]) {
+        if (oldScanner[key] !== undefined) {
+            imported[key] = oldScanner[key];
+        }
+    }
+
+    if (
+        oldScanner.verifiedBounds &&
+        oldScanner.verifiedMapId
+    ) {
+        imported.verifiedMapId =
+            oldScanner.verifiedMapId;
+    }
+
+    const C = {
+        ...DEFAULTS,
+        ...oldWall,
+        ...imported,
+        ...load(SETTINGS_KEY, {})
+    };
+
+    const DB = load(
+        DATABASE_KEY,
+        load('hwa_wall_database_v010', {})
+    );
+
+    const templates = load(TEMPLATE_KEY, {});
+
+    const guilds = new Map(
+        Object.entries(load(DIRECTORY_KEY, {}))
+    );
+
+    let lang = load(
+        LANGUAGE_KEY,
+        load('hwa_scanner_language', 'EN')
+    );
+
+    if (!['EN', 'RU'].includes(lang)) lang = 'EN';
+
+    // ========================================
+    // LOCALIZATION
+    // ========================================
+
+    const T = {
+        title: ['GUILD WALL MONITOR', 'МОНИТОРИНГ СТЕН ГИЛЬДИИ'],
+        ready: ['Ready', 'Готово'],
+        passive: ['Passive observer active', 'Пассивное наблюдение активно'],
+        watchlist: ['WATCHLIST', 'СПИСОК НАБЛЮДЕНИЯ'],
+        guildName: ['Guild Name', 'Название гильдии'],
+        guildId: ['Guild ID', 'ID гильдии'],
+        playerName: ['Player Name', 'Имя игрока'],
+        playerId: ['Player ID', 'ID игрока'],
+        guild: ['Guild', 'Гильдия'],
+        player: ['Player', 'Игрок'],
+        query: ['Enter name or ID', 'Введите имя или ID'],
+        add: ['Add to Watchlist', 'Добавить в список'],
+        remove: ['Remove', 'Удалить'],
+        noWatch: ['Watchlist is empty.', 'Список наблюдения пуст.'],
+        added: ['Added: {name}', 'Добавлено: {name}'],
+        duplicate: ['Already on watchlist.', 'Уже в списке.'],
+        invalidId: ['Invalid numeric ID.', 'Некорректный ID.'],
+        unknownName: ['Name not found. Use an ID or discover it in-game.', 'Имя не найдено. Используйте ID или найдите его в игре.'],
+        ambiguous: ['Multiple matches. Use exact ID.', 'Несколько совпадений. Используйте точный ID.'],
+        start: ['Start Monitoring', 'Начать мониторинг'],
+        stop: ['Stop / F7', 'Стоп / F7'],
+        refresh: ['Refresh Now', 'Обновить сейчас'],
+        fullScan: ['Full Map Scan', 'Полное сканирование'],
+        stopped: ['Stopped.', 'Остановлено.'],
+        interval: ['Refresh interval (minutes)', 'Интервал обновления (мин.)'],
+        critical: ['Critical HP threshold (%)', 'Критический порог (%)'],
+        staleMinutes: ['Stale after (minutes)', 'Устаревание данных (мин.)'],
+        recovery: ['Recover missing players', 'Искать пропавших игроков'],
+        recoveryCooldown: ['Full scan cooldown (minutes)', 'Интервал полных сканирований (мин.)'],
+        healthy: ['Healthy', 'Здоровые'],
+        damaged: ['Damaged', 'Повреждены'],
+        criticalState: ['Critical', 'Критические'],
+        destroyed: ['Destroyed', 'Разрушены'],
+        missing: ['Missing', 'Не найдены'],
+        absent: ['Not found on map', 'Не найден на карте'],
+        stale: ['Stale', 'Устаревшие данные'],
+        unknown: ['Unknown', 'Неизвестно'],
+        wallHealth: ['WALL HEALTH', 'ЗДОРОВЬЕ СТЕН'],
+        wallState: ['Wall state', 'Состояние стены'],
+        observed: ['Last observed', 'Последнее наблюдение'],
+        updated: ['Wall updated', 'Обновление стены'],
+        level: ['Lv.', 'Ур.'],
+        damage: ['Wall damaged', 'Стена повреждена'],
+        repair: ['Wall repaired', 'Стена восстановлена'],
+        events: ['RECENT WALL CHANGES', 'ПОСЛЕДНИЕ ИЗМЕНЕНИЯ СТЕН'],
+        noEvents: ['No recorded changes.', 'Изменений нет.'],
+        settings: ['Settings / Training', 'Настройки / Обучение'],
+        diagnostics: ['DIAGNOSTICS', 'ДИАГНОСТИКА'],
+        copy: ['Copy', 'Копировать'],
+        copyReport: ['Copy Wall Report', 'Копировать отчёт о стенах'],
+        copyDiagnostic: ['Copy Diagnostic Report', 'Копировать диагностику'],
+        copied: ['Copied.', 'Скопировано.'],
+        goTo: ['Go To', 'Перейти'],
+        noData: ['No wall data collected yet.', 'Данные о стенах пока не получены.'],
+        noMap: ['Open the World Map first.', 'Сначала откройте карту мира.'],
+        focus: ['Game window must remain active.', 'Окно игры должно быть активно.'],
+        calibrating: ['Calibrating map zoom...', 'Калибровка масштаба...'],
+        checking: ['Checking sector {x},{y}', 'Проверка сектора {x},{y}'],
+        noFresh: ['No fresh sector response. Data remains stale.', 'Свежие данные сектора не получены.'],
+        searching: ['Searching for {name}', 'Поиск игрока {name}'],
+        fullRecovery: ['Searching the entire map...', 'Поиск по всей карте...'],
+        cooldown: ['Full-map recovery cooldown active.', 'Действует интервал полного сканирования.'],
+        incomplete: ['Incomplete full scan: {n}/{total}. Locations preserved.', 'Неполное сканирование: {n}/{total}. Координаты сохранены.'],
+        complete: ['Full scan complete: {n}/{total}.', 'Сканирование завершено: {n}/{total}.'],
+        refreshDone: ['Targeted refresh completed.', 'Обновление секторов завершено.'],
+        next: ['Next refresh in {time}', 'Следующее обновление через {time}'],
+        last: ['Last refresh', 'Последнее обновление'],
+        responses: ['Native responses', 'Ответы игры'],
+        wallUpdates: ['Wall updates', 'Обновления стен'],
+        damageEvents: ['Damage events', 'События повреждения'],
+        repairEvents: ['Repair events', 'События восстановления'],
+        targeted: ['Targeted refreshes', 'Обновления секторов'],
+        fullScans: ['Full-map searches', 'Поиски по всей карте'],
+        errors: ['Errors', 'Ошибки'],
+        error: ['Error: {error}', 'Ошибка: {error}'],
+        storage: ['Storage failed.', 'Ошибка сохранения.'],
+        mapChanged: ['Map changed. Operation stopped.', 'Карта изменилась. Операция остановлена.'],
+        enableCapture: ['Enable Tab Capture', 'Включить захват вкладки'],
+        disableCapture: ['Disable Capture', 'Отключить захват'],
+        captureActive: ['Tab capture active', 'Захват вкладки активен'],
+        captureRequired: ['Tab capture required', 'Требуется захват вкладки'],
+        chooseTab: ['Select the Hero Wars Alliance game tab.', 'Выберите вкладку Hero Wars Alliance.'],
+        readPosition: ['Read Position', 'Считать координаты'],
+        position: ['Position', 'Координаты'],
+        calibrate: ['Calibrate Zoom', 'Калибровать масштаб'],
+        training: ['COORDINATE TRAINING', 'ОБУЧЕНИЕ КООРДИНАТАМ'],
+        preview: ['Preview & Segment', 'Просмотр и сегментация'],
+        train: ['Train Coordinates', 'Обучить распознаванию'],
+        actualX: ['Actual X', 'Фактический X'],
+        actualY: ['Actual Y', 'Фактический Y'],
+        trained: ['All coordinate characters trained.', 'Все символы обучены.'],
+        untrained: ['Missing templates: {chars}', 'Не хватает шаблонов: {chars}'],
+        trainingSaved: ['Templates saved.', 'Шаблоны сохранены.'],
+        detected: ['Detected {n} characters.', 'Обнаружено символов: {n}.'],
+        wrongCount: ['Detected {n}, expected {expected}.', 'Обнаружено: {n}, ожидалось: {expected}.'],
+        unreadable: ['Unable to read coordinates.', 'Не удалось распознать координаты.'],
+        frameTimeout: ['Fresh video frame timeout.', 'Превышено ожидание кадра.'],
+        safeArea: ['SAFE DRAG AREA', 'БЕЗОПАСНАЯ ОБЛАСТЬ'],
+        left: ['Left %', 'Слева %'],
+        right: ['Right %', 'Справа %'],
+        top: ['Top %', 'Сверху %'],
+        bottom: ['Bottom %', 'Снизу %'],
+        padding: ['Padding px', 'Отступ, пикс.'],
+        diagonalRatio: ['Diagonal ratio', 'Коэффициент диагонали'],
+        showSafeArea: ['Show safe rectangle', 'Показывать безопасную область'],
+        showDragPath: ['Show drag paths', 'Показывать траектории'],
+        movement: ['MOVEMENT SETTINGS', 'НАСТРОЙКИ ДВИЖЕНИЯ'],
+        navigationMultiplier: ['Navigation multiplier', 'Множитель навигации'],
+        scanningMultiplier: ['Scanning multiplier', 'Множитель сканирования'],
+        navigationStep: ['Navigation step', 'Шаг навигации'],
+        horizontalGain: ['Horizontal movement gain', 'Коэффициент перемещения'],
+        scanStep: ['Scanning step', 'Шаг сканирования'],
+        rowSpacing: ['Row spacing', 'Расстояние между рядами'],
+        settleDelay: ['Settle delay ms', 'Пауза после движения, мс'],
+        networkQuiet: ['Network quiet ms', 'Пауза сети, мс'],
+        networkWait: ['Sector response wait ms', 'Ожидание сектора, мс'],
+        wheelDelay: ['Wheel delay ms', 'Интервал прокрутки, мс'],
+        zoomSettle: ['Zoom settle ms', 'Пауза масштабирования, мс'],
+        captureSettings: ['CAPTURE SETTINGS', 'НАСТРОЙКИ ЗАХВАТА'],
+        cropX: ['Crop left %', 'Захват: слева %'],
+        cropY: ['Crop top %', 'Захват: сверху %'],
+        cropWidth: ['Crop width %', 'Ширина захвата %'],
+        cropHeight: ['Crop height %', 'Высота захвата %'],
+        threshold: ['White threshold', 'Порог белого цвета'],
+        minSimilarity: ['Minimum similarity', 'Минимальное сходство'],
+        minMargin: ['Recognition margin', 'Разница совпадений'],
+        boundaries: ['MAP BOUNDARIES', 'ГРАНИЦЫ КАРТЫ'],
+        minChunkX: ['Minimum sector X', 'Минимальный сектор X'],
+        maxChunkX: ['Maximum sector X', 'Максимальный сектор X'],
+        minChunkY: ['Minimum sector Y', 'Минимальный сектор Y'],
+        maxChunkY: ['Maximum sector Y', 'Максимальный сектор Y'],
+        chunkSize: ['Estimated sector size', 'Размер сектора'],
+        verifyBounds: ['Native boundaries verified', 'Границы секторов подтверждены'],
+        boundsHelp: ['Only verify after establishing actual map dimensions.', 'Подтверждайте только после определения размера карты.'],
+        coverage: ['SCAN COVERAGE', 'ПОКРЫТИЕ КАРТЫ'],
+        row: ['Scanning row {n}', 'Сканирование ряда {n}'],
+        south: ['Finding Southern Corner...', 'Поиск южного угла...'],
+        recovering: ['Recovering sector {x},{y}', 'Восстановление сектора {x},{y}'],
+        shield: ['INPUT SHIELD ACTIVE', 'БЛОКИРОВКА ВВОДА АКТИВНА'],
+        manual: ['Manual Navigation', 'Ручная навигация'],
+        guildDirectory: ['Guild Directory', 'Справочник гильдий'],
+        saveGuild: ['Save Guild Name / ID', 'Сохранить название и ID'],
+        knownGuilds: ['Known guilds: {n}', 'Известные гильдии: {n}'],
+        version: ['Version', 'Версия']
+    };
+
+    function tr(key, args = {}) {
+        const text = T[key]?.[lang === 'RU' ? 1 : 0] || key;
+
+        return text.replace(
+            /\{(\w+)\}/g,
+            (m, k) => args[k] ?? m
+        );
+    }
+
+    function date(value) {
+        return value
+            ? new Date(value).toLocaleString(
+                lang === 'RU' ? 'ru-RU' : 'en-GB'
+            )
+            : '—';
+    }
+
+    // ========================================
+    // STATE
+    // ========================================
+
+    let ui = null;
+    let running = false;
+    let busy = false;
+    let cancelled = false;
+
+    let currentMap = null;
+    let latestMapRequest = 0;
+    let position = null;
+
+    let shield = null;
+    let shieldActive = false;
+    let safeOverlay = null;
+    let pathOverlay = null;
+
+    let stream = null;
+    let video = null;
+    let frameCallback = null;
+    let lastFrame = 0;
+
+    let nextRefresh = null;
+    let lastRefresh = null;
+
+    let phaseKey = 'ready';
+    let phaseArgs = {};
+
+    let sequence = 0;
+    let pending = 0;
+    let lastNetwork = 0;
+
+    let saveTimer = null;
+    let renderSignature = '';
+
+    let offsetX = window.screenX;
+    let offsetY = window.screenY;
+
+    const chunks = new Map();
+
+    let fullRun = null;
+
+    const stats = {
+        responses: 0,
+        outposts: 0,
+        wallUpdates: 0,
+        damageEvents: 0,
+        repairEvents: 0,
+        targetedRefreshes: 0,
+        fullScans: 0,
+        movements: 0,
+        coordinateReads: 0,
+        coordinateFailures: 0,
+        errors: 0,
+        log: []
+    };
+
+    function status(key, args = {}) {
+        phaseKey = key;
+        phaseArgs = args;
+
+        if (ui) {
+            ui.status.textContent = tr(key, args);
+        }
+    }
+
+    function log(event, data = null) {
+        stats.log.push({
+            time: now(),
+            event,
+            data
+        });
+
+        stats.log = stats.log.slice(-300);
+    }
+
+    function save() {
+        if (!store(SETTINGS_KEY, C)) {
+            status('storage');
+        }
+    }
+
+    function saveDB() {
+        if (!store(DATABASE_KEY, DB)) {
+            status('storage');
+        }
+    }
+
+    function scheduleSave() {
+        if (saveTimer) return;
+
+        saveTimer = setTimeout(() => {
+            saveTimer = null;
+            saveDB();
+        }, 500);
+    }
+
+    function dbFor(map = currentMap) {
+        if (!map) return null;
+
+        DB[map] ||= {
+            players: {},
+            events: [],
+            lastFullScan: 0
+        };
+
+        DB[map].players ||= {};
+        DB[map].events ||= [];
+
+        return DB[map];
+    }
+
+    function canvas() {
+        const c = document.getElementById('gameCanvas');
+
+        if (!c) throw new Error(tr('noMap'));
+
+        return c;
+    }
+
+    function focused() {
+        return !document.hidden && document.hasFocus();
+    }
+
+    function checkpoint(map = currentMap) {
+        if (cancelled) throw new Error(tr('stopped'));
+
+        if (!focused()) {
+            throw new Error(tr('focus'));
+        }
+
+        if (map !== currentMap) {
+            throw new Error(tr('mapChanged'));
+        }
+    }
+
+    // ========================================
+    // IMPORT EXISTING PLAYER DATABASE
+    // ========================================
+
+    function importLocations(map) {
+        const db = dbFor(map);
+
+        for (const source of ['complete', 'partial']) {
+            const snapshot = load(
+                `hwa_map_scanner_v05_${source}_${map}`,
+                null
+            );
+
+            if (!Array.isArray(snapshot?.players)) continue;
+
+            for (const p of snapshot.players) {
+                if (p.userId == null) continue;
+
+                const id = String(p.userId);
+                const old = db.players[id];
+
+                if (
+                    old &&
+                    (old.observedAt || '') >=
+                    (p.observedAt || '')
+                ) continue;
+
+                db.players[id] = {
+                    ...old,
+                    ...p,
+
+                    userId: id,
+                    clanId: String(p.clanId ?? ''),
+
+                    health: old?.health ?? null,
+                    history: old?.history || [],
+
+                    locationStatus: 'found'
+                };
+            }
+        }
+
+        scheduleSave();
+    }
+
+    function changeMap(map, requestedAt) {
+        if (requestedAt < latestMapRequest) return;
+
+        latestMapRequest = requestedAt;
+
+        if (map === currentMap) return;
+
+        if (busy && currentMap) {
+            cancelled = true;
+        }
+
+        currentMap = map;
+        position = null;
+
+        dbFor(map);
+        importLocations(map);
+
+        renderSignature = '';
+    }
+
+    // ========================================
+    // GUILD DIRECTORY
+    // ========================================
+
+    function guildName(id) {
+        return guilds.get(String(id))?.name ||
+            String(id ?? '');
+    }
+
+    function learnGuild(id, name, source = 'native') {
+        id = String(id ?? '').trim();
+        name = String(name ?? '').trim();
+
+        if (!/^[1-9]\d*$/.test(id) || !name) {
+            return false;
+        }
+
+        if (name.length > 200) return false;
+
+        const old = guilds.get(id);
+
+        if (
+            old?.source === 'manual' &&
+            source !== 'manual'
+        ) return false;
+
+        if (
+            old?.name === name &&
+            old?.source === source
+        ) return false;
+
+        guilds.set(id, {
+            name,
+            source,
+            updatedAt: now()
+        });
+
+        return true;
+    }
+
+    function saveGuilds() {
+        store(
+            DIRECTORY_KEY,
+            Object.fromEntries(guilds)
+        );
+    }
+
+    function discoverGuilds(json) {
+        const stack = [[json, '', 0]];
+
+        const keys = new Set([
+            'clan', 'guild',
+            'ourclan', 'enemyclan', 'opponentclan',
+            'ourguild', 'enemyguild', 'opponentguild',
+            'claninfo', 'guildinfo'
+        ]);
+
+        let visited = 0;
+        let changed = false;
+
+        while (stack.length && visited < 30000) {
+            const [o, key, depth] = stack.pop();
+
+            if (
+                !o ||
+                typeof o !== 'object' ||
+                depth > 18
+            ) continue;
+
+            visited++;
+
+            if (!Array.isArray(o)) {
+                if (o.clanId != null) {
+                    const name = o.clanTitle ?? o.clanName;
+
+                    if (typeof name === 'string') {
+                        changed =
+                            learnGuild(o.clanId, name) ||
+                            changed;
+                    }
+                }
+
+                if (
+                    o.guildId != null &&
+                    typeof o.guildName === 'string'
+                ) {
+                    changed =
+                        learnGuild(o.guildId, o.guildName) ||
+                        changed;
+                }
+
+                if (keys.has(norm(key))) {
+                    const id = o.clanId ?? o.guildId ?? o.id;
+
+                    const name =
+                        o.clanTitle ??
+                        o.clanName ??
+                        o.guildName ??
+                        o.name ??
+                        o.title;
+
+                    if (typeof name === 'string') {
+                        changed =
+                            learnGuild(id, name) ||
+                            changed;
+                    }
+                }
+            }
+
+            for (const [k, child] of Object.entries(o)) {
+                if (child && typeof child === 'object') {
+                    stack.push([child, k, depth + 1]);
+                }
+            }
+        }
+
+        if (changed) saveGuilds();
+    }
+
+    // ========================================
+    // WATCHLIST
+    // ========================================
+
+    function records() {
+        return Object.values(
+            dbFor()?.players || {}
+        );
+    }
+
+    function isWatched(p) {
+        return C.watchlist.some(w =>
+            w.type === 'guild'
+                ? w.id === String(p.clanId)
+                : w.id === String(p.userId)
+        );
+    }
+
+    function addWatch(type, query) {
+        if (busy || running) return false;
+
+        query = String(query ?? '').trim();
+
+        if (!query) return false;
+
+        const guild =
+            type === 'guildId' ||
+            type === 'guildName';
+
+        let id;
+        let name;
+
+        if (type.endsWith('Id')) {
+            if (!/^[1-9]\d*$/.test(query)) {
+                status('invalidId');
+                return false;
+            }
+
+            id = query;
+
+            name = guild
+                ? guildName(id)
+                : records().find(
+                    p => String(p.userId) === id
+                )?.username || id;
+
+        } else {
+            const q = norm(query);
+
+            const source = guild
+                ? [...guilds.entries()].map(
+                    ([id, g]) => ({
+                        id,
+                        name: g.name
+                    })
+                )
+                : records().map(p => ({
+                    id: String(p.userId),
+                    name: p.username
+                }));
+
+            const exact = source.filter(
+                p => norm(p.name) === q
+            );
+
+            const matches = exact.length
+                ? exact
+                : source.filter(
+                    p => norm(p.name).includes(q)
+                );
+
+            if (!matches.length) {
+                status('unknownName');
+                return false;
+            }
+
+            if (matches.length > 1) {
+                status('ambiguous');
+                return false;
+            }
+
+            id = matches[0].id;
+            name = matches[0].name;
+        }
+
+        const entryType = guild ? 'guild' : 'player';
+
+        if (
+            C.watchlist.some(w =>
+                w.id === id &&
+                w.type === entryType
+            )
+        ) {
+            status('duplicate');
+            return false;
+        }
+
+        C.watchlist.push({
+            type: entryType,
+            id,
+            name
+        });
+
+        save();
+
+        status('added', { name });
+        render(true);
+
+        return true;
+    }
+
+    function removeWatch(type, id) {
+        if (running || busy) return;
+
+        C.watchlist = C.watchlist.filter(
+            w => w.type !== type || w.id !== id
+        );
+
+        save();
+        render(true);
+    }
+
+    function watchedPlayers() {
+        const found = new Map();
+
+        for (const p of records()) {
+            if (isWatched(p)) {
+                found.set(String(p.userId), p);
+            }
+        }
+
+        for (const w of C.watchlist) {
+            if (
+                w.type === 'player' &&
+                !found.has(w.id)
+            ) {
+                found.set(w.id, {
+                    userId: w.id,
+                    username: w.name,
+                    health: null,
+                    locationStatus: 'unknown',
+                    history: []
+                });
+            }
+        }
+
+        return [...found.values()].sort(
+            (a, b) =>
+                (a.health ?? Infinity) -
+                (b.health ?? Infinity) ||
+                String(a.username).localeCompare(
+                    String(b.username)
+                )
+        );
+    }
+
+    // ========================================
+    // PASSIVE WALL DATA PROCESSING
+    // ========================================
+
+    function validOutpost(p) {
+        return (
+            p?.userId != null &&
+            typeof p.username === 'string' &&
+            Number.isInteger(p.coordinates?.x) &&
+            Number.isInteger(p.coordinates?.y)
+        );
+    }
+
+    function observePlayer(
+        p,
+        chunk,
+        map,
+        requestedAt,
+        lod
+    ) {
+        if (!validOutpost(p)) return;
+
+        const db = dbFor(map);
+        const id = String(p.userId);
+        const old = db.players[id];
+
+        if (
+            old?.requestTime > requestedAt
+        ) return;
+
+        const wall = p.garrisonWall;
+
+        const hp =
+            Number.isInteger(wall?.health) &&
+            wall.health >= 0 &&
+            wall.health <= MAX_HP
+                ? wall.health
+                : null;
+
+        const sameOutpost =
+            old?.outpostId === p.outpostId;
+
+        const olderWall =
+            sameOutpost &&
+            Number.isFinite(old?.wallVersion) &&
+            Number.isFinite(wall?.version) &&
+            wall.version < old.wallVersion;
+
+        const acceptWall =
+            hp !== null && !olderWall;
+
+        const observedAt = now();
+
+        const entry = {
+            userId: id,
+            username: p.username,
+            clanId: String(p.clanId ?? ''),
+            outpostId: p.outpostId ?? null,
+            level: p.outpostLevel ?? null,
+
+            x: p.coordinates.x,
+            y: p.coordinates.y,
+
+            chunkX: lod === 3
+                ? chunk.chunkCoordinates.x
+                : sameOutpost &&
+                  old?.x === p.coordinates.x &&
+                  old?.y === p.coordinates.y
+                    ? old?.chunkX
+                    : null,
+
+            chunkY: lod === 3
+                ? chunk.chunkCoordinates.y
+                : sameOutpost &&
+                  old?.x === p.coordinates.x &&
+                  old?.y === p.coordinates.y
+                    ? old?.chunkY
+                    : null,
+
+            health: acceptWall
+                ? hp
+                : sameOutpost
+                    ? old?.health ?? null
+                    : null,
+
+            wallState: acceptWall
+                ? wall?.state ?? null
+                : sameOutpost
+                    ? old?.wallState ?? null
+                    : null,
+
+            wallVersion: acceptWall
+                ? wall?.version ?? null
+                : sameOutpost
+                    ? old?.wallVersion ?? null
+                    : null,
+
+            wallUpdatedAt: acceptWall
+                ? wall?.updatedAt ?? null
+                : sameOutpost
+                    ? old?.wallUpdatedAt ?? null
+                    : null,
+
+            wallObservedAt: acceptWall
+                ? observedAt
+                : sameOutpost
+                    ? old?.wallObservedAt ?? null
+                    : null,
+
+            shield: p.outpostShield ?? null,
+
+            observedAt,
+            requestTime: requestedAt,
+
+            locationStatus: 'found',
+            missingSince: null,
+
+            history: old?.history || []
+        };
+
+        if (
+            acceptWall &&
+            sameOutpost &&
+            old?.health != null &&
+            old.health !== hp &&
+            isWatched(entry)
+        ) {
+            const delta = hp - old.health;
+
+            const event = {
+                time: observedAt,
+                userId: id,
+                username: p.username,
+                clanId: entry.clanId,
+                previousHealth: old.health,
+                health: hp,
+                delta,
+                x: entry.x,
+                y: entry.y,
+                wallVersion: entry.wallVersion,
+                type: delta < 0 ? 'damage' : 'repair'
+            };
+
+            entry.history = [
+                ...entry.history,
+                event
+            ].slice(-C.historyLimit);
+
+            db.events.push(event);
+            db.events = db.events.slice(-300);
+
+            if (delta < 0) stats.damageEvents++;
+            else stats.repairEvents++;
+
+            log('wall_change', event);
+        }
+
+        if (
+            acceptWall &&
+            (
+                old?.health !== hp ||
+                old?.wallVersion !== wall?.version
+            )
+        ) {
+            stats.wallUpdates++;
+        }
+
+        db.players[id] = entry;
+
+        stats.outposts++;
+    }
+
+    function processChunk(
+        chunk,
+        map,
+        requestedAt,
+        lod
+    ) {
+        const x = chunk.chunkCoordinates?.x;
+        const y = chunk.chunkCoordinates?.y;
+
+        if (
+            !Number.isInteger(x) ||
+            !Number.isInteger(y) ||
+            !Array.isArray(chunk.outposts)
+        ) return;
+
+        const valid = chunk.outposts.every(validOutpost);
+
+        if (!valid) {
+            if (fullRun) fullRun.errors++;
+            return;
+        }
+
+        if (lod === 3) {
+            const key = `${map}:${x},${y}`;
+            const old = chunks.get(key);
+
+            if (old?.requestedAt > requestedAt) return;
+
+            const record = {
+                x,
+                y,
+                map,
+                sequence: ++sequence,
+                requestedAt,
+                observedAt: now(),
+                updatedAt: chunk.updatedAt ?? null,
+                users: chunk.outposts.map(
+                    p => String(p.userId)
+                )
+            };
+
+            chunks.set(key, record);
+
+            if (
+                fullRun &&
+                fullRun.map === map &&
+                requestedAt >= fullRun.startedAt
+            ) {
+                fullRun.chunks.set(
+                    keyOf(x, y),
+                    record
+                );
+            }
+        }
+
+        for (const p of chunk.outposts) {
+            observePlayer(
+                p,
+                chunk,
+                map,
+                requestedAt,
+                lod
+            );
+        }
+
+        scheduleSave();
+    }
+
+    // ========================================
+    // NATIVE RPC OBSERVER
+    // ========================================
+
+    const originalFetch = window.fetch;
+
+    function isRPC(input) {
+        try {
+            const url = new URL(
+                typeof input === 'string'
+                    ? input
+                    : input.url || String(input),
+                location.href
+            );
+
+            return (
+                url.hostname === 'api.hero-wars-alliance.com' &&
+                url.pathname === '/api/rpc'
+            );
+        } catch {
+            return false;
+        }
+    }
+
+    async function readLimited(body, limit) {
+        if (!body.body) return '';
+
+        const reader = body.body.getReader();
+        const decoder = new TextDecoder();
+
+        let size = 0;
+        const parts = [];
+
+        try {
+            while (true) {
+                const { done, value } = await reader.read();
+
+                if (done) break;
+
+                size += value.byteLength;
+
+                if (size > limit) {
+                    reader.cancel().catch(() => {});
+                    throw new Error('RPC_BODY_LIMIT');
+                }
+
+                parts.push(
+                    decoder.decode(value, { stream: true })
+                );
+            }
+
+            parts.push(decoder.decode());
+
+            return parts.join('');
+
+        } finally {
+            reader.releaseLock();
+        }
+    }
+
+    async function parseCalls(input, init) {
+        let body = init?.body;
+
+        if (
+            body == null &&
+            input instanceof Request
+        ) {
+            body = await readLimited(
+                input.clone(),
+                256 * 1024
+            );
+        }
+
+        if (body instanceof Blob) {
+            if (body.size > 262144) return [];
+            body = await body.text();
+        }
+
+        if (
+            body instanceof ArrayBuffer ||
+            ArrayBuffer.isView(body)
+        ) {
+            body = new TextDecoder().decode(body);
+        }
+
+        if (
+            typeof body !== 'string' ||
+            body.length > 262144
+        ) return [];
+
+        try {
+            const calls = JSON.parse(body).calls;
+
+            return Array.isArray(calls) ? calls : [];
+        } catch {
+            return [];
+        }
+    }
+
+    function chunkCall(c) {
+        return (
+            c.name === 'getChunks' &&
+            c.feature === 'globalMap' &&
+            c.args?.mapId
+        );
+    }
+
+    function guildCall(c) {
+        return (
+            /clan|guild/i.test(
+                `${c.name} ${c.feature}`
+            ) ||
+            [
+                'userGetInfoByIds',
+                'getCurrentBattle',
+                'getCurrentRoundRanks'
+            ].includes(c.name)
+        );
+    }
+
+    window.fetch = function(input, init) {
+        if (!isRPC(input)) {
+            return originalFetch.apply(this, arguments);
+        }
+
+        const requestedAt = Date.now();
+
+        const callsPromise = parseCalls(input, init)
+            .catch(() => []);
+
+        const promise = originalFetch.apply(
+            this,
+            arguments
+        );
+
+        pending++;
+        lastNetwork = performance.now();
+
+        // Attach the observer before returning the
+        // original promise to the game.
+        promise.then(async response => {
+            let copy = null;
+
+            try {
+                copy = response.clone();
+
+                const calls = await callsPromise;
+
+                const relevant = calls.filter(chunkCall);
+
+                const hasGuilds = calls.some(guildCall);
+
+                if (!relevant.length && !hasGuilds) {
+                    copy.body?.cancel().catch(() => {});
+                    return;
+                }
+
+                for (const call of relevant) {
+                    changeMap(
+                        call.args.mapId,
+                        requestedAt
+                    );
+                }
+
+                if (!response.ok) {
+                    throw new Error(`RPC_HTTP_${response.status}`);
+                }
+
+                const text = await readLimited(
+                    copy,
+                    8 * 1024 * 1024
+                );
+
+                const json = JSON.parse(text);
+
+                if (hasGuilds) {
+                    discoverGuilds(json);
+                }
+
+                for (const call of relevant) {
+                    const result = json.results?.find(
+                        r => r.ident === call.ident
+                    ) || (
+                        calls.length === 1 &&
+                        json.results?.length === 1
+                            ? json.results[0]
+                            : null
+                    );
+
+                    const data =
+                        result?.result?.response?.chunks;
+
+                    if (!Array.isArray(data)) {
+                        if (fullRun) fullRun.errors++;
+                        continue;
+                    }
+
+                    stats.responses++;
+
+                    for (const chunk of data) {
+                        processChunk(
+                            chunk,
+                            call.args.mapId,
+                            requestedAt,
+                            call.args.lod
+                        );
+                    }
+                }
+
+            } catch (e) {
+                stats.errors++;
+
+                if (fullRun) fullRun.errors++;
+
+                log('observer_error', e.message);
+
+            } finally {
+                pending = Math.max(0, pending - 1);
+                lastNetwork = performance.now();
+            }
+
+        }, () => {
+            pending = Math.max(0, pending - 1);
+            lastNetwork = performance.now();
+
+            if (fullRun) fullRun.errors++;
+        });
+
+        return promise;
+    };
+
+    async function waitNetwork(map) {
+        const deadline =
+            performance.now() + C.networkTimeout;
+
+        while (true) {
+            checkpoint(map);
+
+            if (
+                pending === 0 &&
+                performance.now() - lastNetwork >=
+                C.networkQuiet
+            ) return true;
+
+            if (performance.now() >= deadline) {
+                return false;
+            }
+
+            await sleep(20);
+        }
+    }
+
+    // ========================================
+    // TAB CAPTURE
+    // ========================================
+
+    function captureActive() {
+        return !!(
+            video &&
+            stream?.getVideoTracks().some(
+                t => t.readyState === 'live'
+            )
+        );
+    }
+
+    function stopCapture() {
+        if (
+            video &&
+            frameCallback != null
+        ) {
+            video.cancelVideoFrameCallback?.(
+                frameCallback
+            );
+        }
+
+        const oldVideo = video;
+        const oldStream = stream;
+
+        video = null;
+        stream = null;
+
+        oldStream?.getTracks().forEach(t => t.stop());
+
+        if (oldVideo) {
+            oldVideo.pause();
+            oldVideo.srcObject = null;
+        }
+
+        frameCallback = null;
+        lastFrame = 0;
+    }
+
+    async function enableCapture() {
+        if (captureActive()) return;
+
+        status('chooseTab');
+
+        try {
+            stream = await navigator.mediaDevices.getDisplayMedia({
+                video: {
+                    displaySurface: 'browser',
+                    frameRate: {
+                        ideal: C.captureFPS,
+                        max: C.captureFPS
+                    }
+                },
+
+                audio: false,
+                preferCurrentTab: true,
+                selfBrowserSurface: 'include'
+            });
+
+            const track = stream.getVideoTracks()[0];
+
+            if (!track) {
+                throw new Error(tr('captureRequired'));
+            }
+
+            if (
+                track.getSettings().displaySurface &&
+                track.getSettings().displaySurface !== 'browser'
+            ) {
+                throw new Error(tr('chooseTab'));
+            }
+
+            video = document.createElement('video');
+
+            video.muted = true;
+            video.autoplay = true;
+            video.playsInline = true;
+            video.srcObject = stream;
+
+            await video.play();
+
+            if (!video.requestVideoFrameCallback) {
+                throw new Error('VIDEO_FRAME_API_UNAVAILABLE');
+            }
+
+            const currentVideo = video;
+
+            function frame() {
+                if (video !== currentVideo) return;
+
+                lastFrame = performance.now();
+
+                frameCallback =
+                    currentVideo.requestVideoFrameCallback(frame);
+            }
+
+            frameCallback =
+                currentVideo.requestVideoFrameCallback(frame);
+
+            track.addEventListener('ended', () => {
+                cancelled = true;
+                stopCapture();
+            }, { once: true });
+
+            status('captureActive');
+
+        } catch (e) {
+            stopCapture();
+            throw e;
+        }
+    }
+
+    async function waitFrame(after) {
+        const deadline =
+            performance.now() + C.frameTimeout;
+
+        while (lastFrame <= after) {
+            if (cancelled) {
+                throw new Error(tr('stopped'));
+            }
+
+            if (!captureActive()) {
+                throw new Error(tr('captureRequired'));
+            }
+
+            if (performance.now() >= deadline) {
+                throw new Error(tr('frameTimeout'));
+            }
+
+            await sleep(10);
+        }
+    }
+
+    // ========================================
+    // COORDINATE RECOGNITION
+    // ========================================
+
+    const crop = document.createElement('canvas');
+
+    const cropCtx = crop.getContext('2d', {
+        willReadFrequently: true
+    });
+
+    function captureCrop() {
+        if (!captureActive()) {
+            throw new Error(tr('captureRequired'));
+        }
+
+        const r = canvas().getBoundingClientRect();
+
+        const sx = video.videoWidth / innerWidth;
+        const sy = video.videoHeight / innerHeight;
+
+        const x = (r.left + r.width * C.cropX / 100) * sx;
+        const y = (r.top + r.height * C.cropY / 100) * sy;
+
+        const w = r.width * C.cropWidth / 100 * sx;
+        const h = r.height * C.cropHeight / 100 * sy;
+
+        crop.width = Math.max(1, Math.round(w * C.scale));
+        crop.height = Math.max(1, Math.round(h * C.scale));
+
+        cropCtx.drawImage(
+            video,
+            x, y, w, h,
+            0, 0,
+            crop.width,
+            crop.height
+        );
+
+        return cropCtx.getImageData(
+            0, 0, crop.width, crop.height
+        );
+    }
+
+    function segment(image) {
+        const { width, height, data } = image;
+
+        const binary = new Uint8Array(width * height);
+        const columns = new Uint32Array(width);
+
+        for (let i = 0; i < binary.length; i++) {
+            const j = i * 4;
+
+            const min = Math.min(
+                data[j], data[j + 1], data[j + 2]
+            );
+
+            const max = Math.max(
+                data[j], data[j + 1], data[j + 2]
+            );
+
+            if (
+                data[j + 3] &&
+                min >= C.threshold &&
+                max - min <= 55
+            ) {
+                binary[i] = 1;
+                columns[i % width]++;
+            }
+        }
+
+        let start = -1;
+        const runs = [];
+
+        for (let x = 0; x <= width; x++) {
+            const occupied =
+                x < width && columns[x] > 0;
+
+            if (occupied && start < 0) {
+                start = x;
+            }
+
+            if (!occupied && start >= 0) {
+                let top = height;
+                let bottom = -1;
+                let pixels = 0;
+
+                for (let y = 0; y < height; y++) {
+                    for (let gx = start; gx < x; gx++) {
+                        if (binary[y * width + gx]) {
+                            top = Math.min(top, y);
+                            bottom = Math.max(bottom, y);
+                            pixels++;
+                        }
+                    }
+                }
+
+                runs.push({
+                    left: start,
+                    top,
+                    width: x - start,
+                    height: bottom - top + 1,
+                    pixels
+                });
+
+                start = -1;
+            }
+        }
+
+        const candidates = runs.filter(g =>
+            g.height >= 8 &&
+            g.width >= 2 &&
+            g.pixels >= 15
+        );
+
+        if (!candidates.length) return [];
+
+        const maxHeight = Math.max(
+            ...candidates.map(g => g.height)
+        );
+
+        const glyphs = candidates.filter(g =>
+            g.height >= maxHeight * 0.72 &&
+            g.height <= maxHeight * 1.15 &&
+            g.width <= maxHeight * 1.3
+        );
+
+        for (const g of glyphs) {
+            g.aspect = g.width / g.height;
+            g.bitmap = [];
+
+            for (let y = 0; y < C.templateHeight; y++) {
+                for (let x = 0; x < C.templateWidth; x++) {
+                    const gx = g.left + Math.min(
+                        g.width - 1,
+                        Math.floor(
+                            x * g.width / C.templateWidth
+                        )
+                    );
+
+                    const gy = g.top + Math.min(
+                        g.height - 1,
+                        Math.floor(
+                            y * g.height / C.templateHeight
+                        )
+                    );
+
+                    g.bitmap.push(
+                        binary[gy * width + gx]
+                    );
+                }
+            }
+        }
+
+        return glyphs;
+    }
+
+    function similarity(a, b) {
+        if (
+            a.bitmap?.length !== b.bitmap?.length
+        ) return 0;
+
+        const w = C.templateWidth;
+        const h = C.templateHeight;
+
+        let best = 0;
+
+        for (let dy = -1; dy <= 1; dy++) {
+            for (let dx = -1; dx <= 1; dx++) {
+                let overlap = 0;
+                let ca = 0;
+                let cb = 0;
+
+                for (let y = 0; y < h; y++) {
+                    for (let x = 0; x < w; x++) {
+                        const av = a.bitmap[y * w + x];
+
+                        const bx = x + dx;
+                        const by = y + dy;
+
+                        const bv =
+                            bx >= 0 && bx < w &&
+                            by >= 0 && by < h
+                                ? b.bitmap[by * w + bx]
+                                : 0;
+
+                        ca += av;
+                        cb += bv;
+
+                        if (av && bv) overlap++;
+                    }
+                }
+
+                best = Math.max(
+                    best,
+                    2 * overlap / Math.max(1, ca + cb)
+                );
+            }
+        }
+
+        const aspect =
+            Math.min(a.aspect, b.aspect) /
+            Math.max(a.aspect, b.aspect);
+
+        return best * 0.90 + aspect * 0.10;
+    }
+
+    function missingTemplates() {
+        return [...'0123456789XY:'].filter(
+            k => !templates[k]?.length
+        );
+    }
+
+    function recognize(glyphs) {
+        const result = [];
+
+        for (const glyph of glyphs) {
+            const scores = [];
+
+            for (const [label, examples] of Object.entries(templates)) {
+                if (!Array.isArray(examples)) continue;
+
+                let score = 0;
+
+                for (const example of examples) {
+                    score = Math.max(
+                        score,
+                        similarity(glyph, example)
+                    );
+                }
+
+                scores.push({ label, score });
+            }
+
+            scores.sort((a, b) => b.score - a.score);
+
+            const first = scores[0];
+            const second = scores[1];
+
+            result.push(
+                first &&
+                first.score >= C.minSimilarity &&
+                first.score - (second?.score || 0) >= C.minMargin
+                    ? first.label
+                    : '?'
+            );
+        }
+
+        const text = result.join('');
+
+        const match = text.match(
+            /^X:(\d{1,4})Y:(\d{1,4})$/
+        );
+
+        if (!match) return null;
+
+        const x = Number(match[1]);
+        const y = Number(match[2]);
+
+        if (x > 1000 || y > 1000) return null;
+
+        return { x, y };
+    }
+
+    function drawPreview(image, glyphs) {
+        if (!ui?.preview) return;
+
+        ui.preview.width = image.width;
+        ui.preview.height = image.height;
+
+        const ctx = ui.preview.getContext('2d');
+
+        ctx.putImageData(image, 0, 0);
+        ctx.strokeStyle = '#22ff66';
+        ctx.lineWidth = 2;
+
+        for (const g of glyphs) {
+            ctx.strokeRect(
+                g.left,
+                g.top,
+                g.width,
+                g.height
+            );
+        }
+    }
+
+    async function preview() {
+        await waitFrame(performance.now());
+
+        const image = captureCrop();
+        const glyphs = segment(image);
+
+        drawPreview(image, glyphs);
+
+        status('detected', { n: glyphs.length });
+
+        return glyphs;
+    }
+
+    async function train(x, y) {
+        if (
+            !/^\d{1,4}$/.test(String(x)) ||
+            !/^\d{1,4}$/.test(String(y))
+        ) {
+            throw new Error(tr('unreadable'));
+        }
+
+        const glyphs = await preview();
+
+        const labels = [
+            'X', ':', ...String(x),
+            'Y', ':', ...String(y)
+        ];
+
+        if (glyphs.length !== labels.length) {
+            status('wrongCount', {
+                n: glyphs.length,
+                expected: labels.length
+            });
+
+            return;
+        }
+
+        labels.forEach((key, i) => {
+            templates[key] ||= [];
+
+            templates[key].push({
+                bitmap: glyphs[i].bitmap,
+                aspect: glyphs[i].aspect
+            });
+
+            templates[key] = templates[key].slice(
+                -C.maxTemplatesPerDigit
+            );
+        });
+
+        store(TEMPLATE_KEY, templates);
+
+        status('trainingSaved');
+    }
+
+    async function readPosition(
+        after = performance.now(),
+        agreement = true
+    ) {
+        if (missingTemplates().length) {
+            throw new Error(
+                tr('untrained', {
+                    chars: missingTemplates().join(', ')
+                })
+            );
+        }
+
+        let previous = null;
+
+        for (let i = 0; i < C.coordinateRetries; i++) {
+            checkpoint();
+
+            try {
+                await waitFrame(after);
+
+                const image = captureCrop();
+                const glyphs = segment(image);
+
+                const p = recognize(glyphs);
+
+                if (
+                    ui &&
+                    ui.settings.style.display !== 'none'
+                ) {
+                    drawPreview(image, glyphs);
+                }
+
+                if (p) {
+                    const agrees =
+                        previous &&
+                        Math.abs(p.x - previous.x) <=
+                            C.coordinateTolerance &&
+                        Math.abs(p.y - previous.y) <=
+                            C.coordinateTolerance;
+
+                    if (!agreement || agrees) {
+                        position = p;
+                        stats.coordinateReads++;
+
+                        return p;
+                    }
+
+                    previous = p;
+
+                } else {
+                    previous = null;
+                    stats.coordinateFailures++;
+                }
+
+            } catch (e) {
+                if (cancelled || !focused()) throw e;
+
+                stats.coordinateFailures++;
+                log('coordinate_error', e.message);
+
+                previous = null;
+            }
+
+            after = performance.now();
+
+            await sleep(10);
+        }
+
+        position = null;
+
+        throw new Error(tr('unreadable'));
+    }
+
+    // ========================================
+    // INPUT SHIELD
+    // ========================================
+
+    const inputEvents = [
+        'pointerdown', 'pointerup', 'pointermove',
+        'pointerrawupdate', 'pointerover', 'pointerout',
+        'pointercancel',
+        'mousedown', 'mouseup', 'mousemove',
+        'mouseover', 'mouseout',
+        'click', 'dblclick', 'contextmenu',
+        'wheel',
+        'touchstart', 'touchmove', 'touchend',
+        'keydown', 'keyup', 'keypress'
+    ];
+
+    function blockInput(e) {
+        if (!e.isTrusted) return;
+
+        if (
+            e.type === 'keydown' &&
+            e.code === 'F7' &&
+            (running || busy)
+        ) {
+            stop();
+
+            e.preventDefault();
+            e.stopImmediatePropagation();
+
+            return;
+        }
+
+        if (!shieldActive) return;
+
+        const inside =
+            ui?.host &&
+            e.composedPath().includes(ui.host);
+
+        const movement = [
+            'mousemove',
+            'pointermove',
+            'pointerrawupdate',
+            'touchmove'
+        ].includes(e.type);
+
+        if (inside && !movement) return;
+
+        if (e.cancelable) e.preventDefault();
+
+        e.stopImmediatePropagation();
+    }
+
+    for (const event of inputEvents) {
+        window.addEventListener(
+            event,
+            blockInput,
+            { capture: true, passive: false }
+        );
+    }
+
+    window.addEventListener('mousemove', e => {
+        if (!e.isTrusted || shieldActive) return;
+
+        offsetX = e.screenX - e.clientX;
+        offsetY = e.screenY - e.clientY;
+    }, true);
+
+    function enableShield() {
+        if (shieldActive) return;
+
+        shield = document.createElement('div');
+
+        shield.style.cssText = `
+            position:fixed;
+            inset:0;
+            z-index:2147483645;
+            background:transparent;
+            pointer-events:auto;
+            touch-action:none;
+        `;
+
+        document.body.appendChild(shield);
+
+        shieldActive = true;
+    }
+
+    function disableShield() {
+        shieldActive = false;
+        shield?.remove();
+        shield = null;
+    }
+
+    // ========================================
+    // SAFE AREA
+    // ========================================
+
+    function safeArea() {
+        const r = canvas().getBoundingClientRect();
+
+        const a = {
+            left: r.left + r.width * C.left / 100,
+            right: r.left + r.width * C.right / 100,
+            top: r.top + r.height * C.top / 100,
+            bottom: r.top + r.height * C.bottom / 100
+        };
+
+        a.width = a.right - a.left;
+        a.height = a.bottom - a.top;
+        a.cx = (a.left + a.right) / 2;
+        a.cy = (a.top + a.bottom) / 2;
+
+        return a;
+    }
+
+    function updateOverlay() {
+        safeOverlay?.remove();
+        safeOverlay = null;
+
+        if (!C.showSafeArea) return;
+
+        let a;
+
+        try {
+            a = safeArea();
+        } catch {
+            return;
+        }
+
+        safeOverlay = document.createElement('div');
+
+        safeOverlay.style.cssText = `
+            position:fixed;
+            left:${a.left}px;
+            top:${a.top}px;
+            width:${a.width}px;
+            height:${a.height}px;
+            border:2px dashed #22ff66;
+            pointer-events:none;
+            box-sizing:border-box;
+            z-index:2147483646;
+        `;
+
+        document.body.appendChild(safeOverlay);
+    }
+
+    function clearPath() {
+        pathOverlay?.remove();
+        pathOverlay = null;
+    }
+
+    function drawPath(path) {
+        clearPath();
+
+        if (!C.showDragPath) return;
+
+        pathOverlay = document.createElement('div');
+
+        const dx = path.ex - path.sx;
+        const dy = path.ey - path.sy;
+
+        pathOverlay.style.cssText = `
+            position:fixed;
+            left:${path.sx}px;
+            top:${path.sy}px;
+            width:${Math.hypot(dx, dy)}px;
+            height:3px;
+            background:#38bdf8;
+            transform-origin:0 50%;
+            transform:rotate(${Math.atan2(dy, dx)}rad);
+            pointer-events:none;
+            z-index:2147483646;
+        `;
+
+        document.body.appendChild(pathOverlay);
+    }
+
+    // ========================================
+    // SYNTHETIC DRAG ENGINE
+    // ========================================
+
+    function pair(target, stage, x, y, held, dx = 0, dy = 0) {
+        x = Math.round(x);
+        y = Math.round(y);
+
+        const common = {
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+            view: window,
+
+            clientX: x,
+            clientY: y,
+
+            screenX: Math.round(x + offsetX),
+            screenY: Math.round(y + offsetY),
+
+            movementX: Math.round(dx),
+            movementY: Math.round(dy),
+
+            buttons: held ? 1 : 0
+        };
+
+        target.dispatchEvent(
+            new PointerEvent('pointer' + stage, {
+                ...common,
+                pointerId: 1,
+                pointerType: 'mouse',
+                isPrimary: true,
+                width: 1,
+                height: 1,
+                pressure: held ? 0.5 : 0,
+                button: stage === 'move' ? -1 : 0
+            })
+        );
+
+        target.dispatchEvent(
+            new MouseEvent('mouse' + stage, {
+                ...common,
+                button: 0,
+                detail: stage === 'move' ? 0 : 1
+            })
+        );
+    }
+
+    function calculateDrag(
+        dx,
+        dy,
+        multiplier,
+        alternate = 0
+    ) {
+        const a = safeArea();
+
+        const L = a.left + C.padding;
+        const R = a.right - C.padding;
+        const T = a.top + C.padding;
+        const B = a.bottom - C.padding;
+
+        const width = R - L;
+        const height = B - T;
+
+        if (width <= 0 || height <= 0) {
+            throw new Error('INVALID_SAFE_AREA');
+        }
+
+        multiplier = clamp(multiplier, 1, 5);
+
+        const gain = C.horizontalGain * 2;
+
+        let px =
+            (dy - dx) / gain / multiplier;
+
+        let py =
+            (dx + dy) /
+            C.diagonalRatio /
+            gain /
+            multiplier;
+
+        const scale = Math.min(
+            1,
+            C.navigationX / Math.max(1, Math.abs(px)),
+            width / Math.max(1, Math.abs(px)),
+            height / Math.max(1, Math.abs(py))
+        );
+
+        px *= scale;
+        py *= scale;
+
+        const offsets = [
+            [0, 0],
+            [0.18, 0],
+            [-0.18, 0],
+            [0, 0.18],
+            [0, -0.18]
+        ];
+
+        const [ox, oy] =
+            offsets[alternate % offsets.length];
+
+        let sx = a.cx - px / 2 + ox * width;
+        let sy = a.cy - py / 2 + oy * height;
+
+        if (multiplier === 1) {
+            sx = clamp(
+                sx,
+                L - Math.min(0, px),
+                R - Math.max(0, px)
+            );
+
+            sy = clamp(
+                sy,
+                T - Math.min(0, py),
+                B - Math.max(0, py)
+            );
+
+        } else {
+            sx = clamp(sx, L, R);
+            sy = clamp(sy, T, B);
+        }
+
+        return {
+            sx: Math.round(sx),
+            sy: Math.round(sy),
+            ex: Math.round(sx + px * multiplier),
+            ey: Math.round(sy + py * multiplier),
+            multiplier
+        };
+    }
+
+    async function drag(path, map) {
+        checkpoint(map);
+
+        const c = canvas();
+
+        let x = path.sx;
+        let y = path.sy;
+        let pressed = false;
+
+        drawPath(path);
+
+        try {
+            pair(c, 'move', x, y, false);
+
+            await sleep(C.hoverDelay);
+
+            checkpoint(map);
+
+            pair(c, 'down', x, y, true);
+
+            pressed = true;
+
+            await sleep(C.pressDelay);
+
+            for (let i = 1; i <= C.dragSteps; i++) {
+                checkpoint(map);
+
+                const t = i / C.dragSteps;
+                const ease = t * t * (3 - 2 * t);
+
+                const nx = Math.round(
+                    path.sx + (path.ex - path.sx) * ease
+                );
+
+                const ny = Math.round(
+                    path.sy + (path.ey - path.sy) * ease
+                );
+
+                pair(
+                    c,
+                    'move',
+                    nx, ny,
+                    true,
+                    nx - x,
+                    ny - y
+                );
+
+                x = nx;
+                y = ny;
+
+                await sleep(C.moveDelay);
+            }
+
+            await sleep(C.releaseDelay);
+
+        } finally {
+            if (pressed) {
+                pair(c, 'up', x, y, false);
+            }
+
+            clearPath();
+        }
+
+        const releasedAt = performance.now();
+
+        await sleep(C.settleDelay);
+
+        checkpoint(map);
+
+        return releasedAt;
+    }
+
+    async function move(dx, dy, multiplier, map, alternate = 0) {
+        checkpoint(map);
+
+        const before =
+            position || await readPosition();
+
+        const path = calculateDrag(
+            dx,
+            dy,
+            multiplier,
+            alternate
+        );
+
+        const releasedAt = await drag(path, map);
+
+        position = null;
+
+        const after = await readPosition(
+            releasedAt,
+            true
+        );
+
+        stats.movements++;
+
+        const result = {
+            before,
+            after,
+            deltaX: after.x - before.x,
+            deltaY: after.y - before.y,
+            multiplier,
+            desiredX: dx,
+            desiredY: dy
+        };
+
+        log('movement', result);
+
+        await waitNetwork(map);
+
+        return result;
+    }
+
+    async function moveWithRecovery(
+        dx,
+        dy,
+        multiplier,
+        map
+    ) {
+        const attempts = [
+            [1, multiplier],
+            [0.65, 1],
+            [0.65, 1],
+            [0.45, 1]
+        ];
+
+        for (let i = 0; i < attempts.length; i++) {
+            const [scale, m] = attempts[i];
+
+            const result = await move(
+                dx * scale,
+                dy * scale,
+                m,
+                map,
+                i
+            );
+
+            const progress =
+                (
+                    result.deltaX * dx +
+                    result.deltaY * dy
+                ) / Math.max(1, Math.hypot(dx, dy));
+
+            if (progress >= 3) return true;
+        }
+
+        return false;
+    }
+
+    // ========================================
+    // ZOOM CALIBRATION
+    // ========================================
+
+    function wheel(direction) {
+        const c = canvas();
+        const r = c.getBoundingClientRect();
+
+        c.dispatchEvent(new WheelEvent('wheel', {
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+            view: window,
+
+            clientX: r.left + r.width / 2,
+            clientY: r.top + r.height / 2,
+
+            deltaY: direction * 120,
+            deltaMode: 0
+        }));
+    }
+
+    async function calibrate(map) {
+        status('calibrating');
+
+        position = null;
+
+        for (let i = 0; i < C.zoomIn; i++) {
+            checkpoint(map);
+            wheel(-1);
+            await sleep(C.wheelDelay);
+        }
+
+        await sleep(C.zoomSettle);
+
+        for (let i = 0; i < C.zoomOut; i++) {
+            checkpoint(map);
+            wheel(1);
+            await sleep(C.wheelDelay);
+        }
+
+        await sleep(C.zoomSettle);
+
+        await readPosition();
+        await waitNetwork(map);
+    }
+
+    // ========================================
+    // COORDINATE NAVIGATION
+    // ========================================
+
+    async function navigateTo(x, y, map, tolerance = 20) {
+        x = clamp(x, 40, 960);
+        y = clamp(y, 40, 960);
+
+        let stalled = 0;
+
+        for (let i = 0; i < 100; i++) {
+            checkpoint(map);
+
+            if (!position) await readPosition();
+
+            let dx = x - position.x;
+            let dy = y - position.y;
+
+            if (
+                Math.abs(dx) <= tolerance &&
+                Math.abs(dy) <= tolerance
+            ) return true;
+
+            const distance = Math.hypot(dx, dy);
+
+            const multiplier =
+                distance > 80
+                    ? C.navigationMultiplier
+                    : 1;
+
+            const scale = Math.min(
+                1,
+                C.navigationStep / distance
+            );
+
+            dx *= scale;
+            dy *= scale;
+
+            const ok = await moveWithRecovery(
+                dx,
+                dy,
+                multiplier,
+                map
+            );
+
+            const remaining = Math.hypot(
+                x - position.x,
+                y - position.y
+            );
+
+            if (!ok || remaining >= distance - 3) {
+                stalled++;
+            } else {
+                stalled = 0;
+            }
+
+            if (stalled >= 3) return false;
+        }
+
+        return false;
+    }
+
+    // ========================================
+    // TARGETED SECTOR REFRESH
+    // ========================================
+
+    function located(p) {
+        return (
+            Number.isInteger(p.x) &&
+            Number.isInteger(p.y)
+        );
+    }
+
+    function sectorGroups(players) {
+        const groups = new Map();
+
+        for (const p of players) {
+            if (
+                !located(p) ||
+                p.locationStatus === 'absent'
+            ) continue;
+
+            const hasSector =
+                Number.isInteger(p.chunkX) &&
+                Number.isInteger(p.chunkY);
+
+            const key = hasSector
+                ? keyOf(p.chunkX, p.chunkY)
+                : `player:${p.userId}`;
+
+            if (!groups.has(key)) {
+                groups.set(key, {
+                    key,
+                    x: p.x,
+                    y: p.y,
+                    chunkX: p.chunkX,
+                    chunkY: p.chunkY,
+                    players: []
+                });
+            }
+
+            groups.get(key).players.push(p);
+        }
+
+        return [...groups.values()];
+    }
+
+    function orderTargets(groups) {
+        const remaining = [...groups];
+        const ordered = [];
+
+        let p = position || { x: 500, y: 500 };
+
+        while (remaining.length) {
+            remaining.sort((a, b) =>
+                Math.hypot(a.x - p.x, a.y - p.y) -
+                Math.hypot(b.x - p.x, b.y - p.y)
+            );
+
+            p = remaining.shift();
+
+            ordered.push(p);
+        }
+
+        return ordered;
+    }
+
+    function freshPlayer(map, id, since) {
+        const p = dbFor(map)?.players[id];
+
+        return p &&
+               p.requestTime >= since &&
+               p.locationStatus === 'found'
+            ? p
+            : null;
+    }
+
+    function freshSector(map, x, y, since) {
+        const c = chunks.get(`${map}:${x},${y}`);
+
+        return c && c.requestedAt >= since
+            ? c
+            : null;
+    }
+
+    function markMissing(map, player) {
+        const db = dbFor(map);
+
+        db.players[player.userId] = {
+            ...player,
+            ...db.players[player.userId],
+
+            locationStatus: 'missing',
+
+            missingSince:
+                player.missingSince || now()
+        };
+    }
+
+    async function refreshSector(target, map, since) {
+        if (
+            target.players.every(
+                p => freshPlayer(map, p.userId, since)
+            )
+        ) return [];
+
+        status('checking', {
+            x: target.chunkX ?? '?',
+            y: target.chunkY ?? '?'
+        });
+
+        let sector = freshSector(
+            map,
+            target.chunkX,
+            target.chunkY,
+            since
+        );
+
+        if (!sector) {
+            await navigateTo(
+                target.x,
+                target.y,
+                map
+            );
+
+            await sleep(C.networkWait);
+            await waitNetwork(map);
+
+            sector = freshSector(
+                map,
+                target.chunkX,
+                target.chunkY,
+                since
+            );
+        }
+
+        // If the target was already visible, attempt
+        // a small excursion and return. This may
+        // encourage the native client to refresh.
+        if (!sector) {
+            const dx =
+                target.x < 500
+                    ? C.chunkSize * 2
+                    : -C.chunkSize * 2;
+
+            await navigateTo(
+                target.x + dx,
+                target.y,
+                map
+            );
+
+            await navigateTo(
+                target.x,
+                target.y,
+                map
+            );
+
+            await sleep(C.networkWait);
+            await waitNetwork(map);
+
+            sector = freshSector(
+                map,
+                target.chunkX,
+                target.chunkY,
+                since
+            );
+        }
+
+        if (!sector) {
+            status('noFresh');
+
+            log('stale_sector', {
+                sector: target.key
+            });
+
+            return [];
+        }
+
+        const missing = [];
+
+        for (const p of target.players) {
+            if (
+                !freshPlayer(map, p.userId, since) &&
+                !sector.users.includes(String(p.userId))
+            ) {
+                markMissing(map, p);
+                missing.push(p);
+            }
+        }
+
+        return missing;
+    }
+
+    // ========================================
+    // NEARBY PLAYER SEARCH
+    // ========================================
+
+    async function searchNearby(p, map, since) {
+        if (!located(p)) return false;
+
+        status('searching', {
+            name: p.username
+        });
+
+        const d = C.chunkSize;
+
+        for (const [dx, dy] of [
+            [d, 0],
+            [0, d],
+            [-d, 0],
+            [0, -d]
+        ]) {
+            checkpoint(map);
+
+            if (freshPlayer(map, p.userId, since)) {
+                return true;
+            }
+
+            await navigateTo(
+                p.x + dx,
+                p.y + dy,
+                map
+            );
+
+            await sleep(C.networkWait);
+            await waitNetwork(map);
+
+            if (freshPlayer(map, p.userId, since)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // ========================================
+    // FULL MAP COVERAGE
+    // ========================================
+
+    function coverage(run = fullRun) {
+        const missing = [];
+        const outside = [];
+
+        let captured = 0;
+        let total = 0;
+
+        const data = run?.chunks || new Map();
+
+        for (let y = C.minChunkY; y <= C.maxChunkY; y++) {
+            for (let x = C.minChunkX; x <= C.maxChunkX; x++) {
+                total++;
+
+                if (data.has(keyOf(x, y))) {
+                    captured++;
+                } else {
+                    missing.push({ x, y });
+                }
+            }
+        }
+
+        for (const c of data.values()) {
+            if (
+                c.x < C.minChunkX ||
+                c.x > C.maxChunkX ||
+                c.y < C.minChunkY ||
+                c.y > C.maxChunkY
+            ) {
+                outside.push({ x: c.x, y: c.y });
+            }
+        }
+
+        return {
+            captured,
+            total,
+            missing,
+            outside,
+            percent: total ? captured / total * 100 : 0
+        };
+    }
+
+    let lastCoverage = null;
+
+    async function fullMapScan(map, force = false) {
+        const db = dbFor(map);
+
+        if (
+            !force &&
+            Date.now() - (db.lastFullScan || 0) <
+                C.recoveryCooldown * 60000
+        ) {
+            status('cooldown');
+            return false;
+        }
+
+        db.lastFullScan = Date.now();
+
+        stats.fullScans++;
+
+        fullRun = {
+            map,
+            startedAt: Date.now(),
+            chunks: new Map(),
+            errors: 0
+        };
+
+        const run = fullRun;
+
+        let complete = false;
+
+        try {
+            status('fullRecovery');
+
+            await calibrate(map);
+
+            status('south');
+
+            const south = await navigateTo(
+                40, 40, map, 30
+            );
+
+            if (!south) {
+                log('south_incomplete', position);
+            }
+
+            let direction = 1;
+
+            let targetY = clamp(
+                position.y,
+                C.lowY,
+                C.highY
+            );
+
+            for (let row = 1; row <= 60; row++) {
+                checkpoint(map);
+
+                status('row', { n: row });
+
+                for (let step = 0; step < 120; step++) {
+                    checkpoint(map);
+
+                    if (!coverage().missing.length) break;
+
+                    const p = position;
+
+                    const remaining =
+                        direction > 0
+                            ? C.highX - p.x
+                            : p.x - C.lowX;
+
+                    if (remaining <= 5) break;
+
+                    const dx =
+                        direction *
+                        Math.min(C.scanStep, remaining);
+
+                    const dy = clamp(
+                        (targetY - p.y) * C.steeringGain,
+                        -C.maximumCorrection,
+                        C.maximumCorrection
+                    );
+
+                    const ok = await moveWithRecovery(
+                        dx,
+                        dy,
+                        C.scanningMultiplier,
+                        map
+                    );
+
+                    if (!ok) {
+                        log('row_stall', {
+                            row,
+                            position
+                        });
+
+                        break;
+                    }
+                }
+
+                if (!coverage().missing.length) break;
+
+                if (targetY >= C.highY) break;
+
+                targetY = Math.min(
+                    C.highY,
+                    targetY + C.rowSpacing
+                );
+
+                const edgeX =
+                    direction > 0
+                        ? C.highX
+                        : C.lowX;
+
+                const reached = await navigateTo(
+                    edgeX,
+                    targetY,
+                    map
+                );
+
+                if (!reached) break;
+
+                direction *= -1;
+            }
+
+            // Recover missing native sectors.
+            // At most 100 additional destinations.
+            for (let i = 0; i < 100; i++) {
+                checkpoint(map);
+
+                const missing = coverage().missing;
+
+                if (!missing.length) break;
+
+                const attempted = new Set(
+                    run.attempted || []
+                );
+
+                const available = missing.filter(
+                    c => !attempted.has(
+                        keyOf(c.x, c.y)
+                    )
+                );
+
+                if (!available.length) break;
+
+                available.sort((a, b) =>
+                    Math.hypot(
+                        (a.x + 0.5) * C.chunkSize - position.x,
+                        (a.y + 0.5) * C.chunkSize - position.y
+                    ) -
+                    Math.hypot(
+                        (b.x + 0.5) * C.chunkSize - position.x,
+                        (b.y + 0.5) * C.chunkSize - position.y
+                    )
+                );
+
+                const target = available[0];
+
+                attempted.add(
+                    keyOf(target.x, target.y)
+                );
+
+                run.attempted = [...attempted];
+
+                status('recovering', target);
+
+                await navigateTo(
+                    (target.x + 0.5) * C.chunkSize,
+                    (target.y + 0.5) * C.chunkSize,
+                    map,
+                    15
+                );
+
+                await sleep(C.networkWait);
+                await waitNetwork(map);
+            }
+
+            const networkReady =
+                await waitNetwork(map);
+
+            const c = coverage();
+
+            complete = (
+                networkReady &&
+                C.verifiedMapId === map &&
+                c.total > 0 &&
+                c.captured === c.total &&
+                !c.outside.length &&
+                run.errors === 0 &&
+                !cancelled
+            );
+
+            if (complete) {
+                const found = new Set();
+
+                for (const chunk of run.chunks.values()) {
+                    for (const id of chunk.users) {
+                        found.add(id);
+                    }
+                }
+
+                for (const p of watchedPlayers()) {
+                    if (
+                        !found.has(String(p.userId)) &&
+                        !freshPlayer(
+                            map,
+                            p.userId,
+                            run.startedAt
+                        )
+                    ) {
+                        db.players[p.userId] = {
+                            ...p,
+                            locationStatus: 'absent',
+                            absenceConfirmedAt: now()
+                        };
+                    }
+                }
+            }
+
+            status(
+                complete ? 'complete' : 'incomplete',
+                {
+                    n: c.captured,
+                    total: c.total
+                }
+            );
+
+            return complete;
+
+        } finally {
+            lastCoverage = {
+    ...coverage(run),
+
+    map: run.map,
+    complete,
+                errors: run.errors,
+                startedAt: run.startedAt,
+                finishedAt: now(),
+
+                chunks: [...run.chunks.keys()]
+            };
+
+            fullRun = null;
+
+            saveDB();
+        }
+    }
+
+    // ========================================
+    // TARGETED MONITORING WORKFLOW
+    // ========================================
+
+    async function refreshCycle(map) {
+        const since = Date.now();
+
+        stats.targetedRefreshes++;
+
+        await calibrate(map);
+
+        const targets = orderTargets(
+            sectorGroups(watchedPlayers())
+        );
+
+        const missing = new Map();
+
+        for (const target of targets) {
+            checkpoint(map);
+
+            const absent = await refreshSector(
+                target,
+                map,
+                since
+            );
+
+            for (const p of absent) {
+                missing.set(String(p.userId), p);
+            }
+        }
+
+        for (const p of watchedPlayers()) {
+            if (
+                !located(p) ||
+                ['missing', 'absent'].includes(
+                    p.locationStatus
+                )
+            ) {
+                missing.set(String(p.userId), p);
+            }
+        }
+
+        let recoveryNeeded = false;
+
+        for (const p of missing.values()) {
+            if (freshPlayer(map, p.userId, since)) {
+                continue;
+            }
+
+            const found = await searchNearby(
+                p,
+                map,
+                since
+            );
+
+            if (!found) recoveryNeeded = true;
+        }
+
+        // Discover guilds with no known members yet.
+        for (const w of C.watchlist) {
+            if (
+                w.type === 'guild' &&
+                !records().some(
+                    p => String(p.clanId) === w.id
+                )
+            ) {
+                recoveryNeeded = true;
+            }
+        }
+
+        if (recoveryNeeded && C.recovery) {
+            await fullMapScan(map, false);
+        } else {
+            status('refreshDone');
+        }
+
+        lastRefresh = now();
+
+        saveDB();
+    }
+
+    // ========================================
+    // OPERATION CONTROL
+    // ========================================
+
+    async function operation(action, capture = true) {
+        if (busy || running) return;
+
+        busy = true;
+        cancelled = false;
+
+        render(true);
+
+        try {
+            if (capture) await enableCapture();
+
+            checkpoint();
+
+            if (capture) enableShield();
+
+            return await action(currentMap);
+
+        } catch (e) {
+            if (!cancelled) {
+                stats.errors++;
+
+                status('error', {
+                    error: e.message
+                });
+
+                log('operation_error', e.message);
+            }
+
+        } finally {
+            disableShield();
+            clearPath();
+
+            busy = false;
+
+            saveDB();
+            render(true);
+        }
+    }
+
+    async function refreshNow() {
+        if (!currentMap) {
+            status('noMap');
+            return;
+        }
+
+        if (!C.watchlist.length) {
+            status('noWatch');
+            return;
+        }
+
+        return operation(refreshCycle);
+    }
+
+    async function start() {
+        if (running || busy) return;
+
+        if (!C.watchlist.length) {
+            status('noWatch');
+            return;
+        }
+
+        if (!currentMap) {
+            status('noMap');
+            return;
+        }
+
+        running = true;
+        busy = true;
+        cancelled = false;
+
+        const map = currentMap;
+
+        render(true);
+
+        try {
+            await enableCapture();
+
+            while (!cancelled) {
+                while (!focused() && !cancelled) {
+                    status('focus');
+                    await sleep(500);
+                }
+
+                if (cancelled) break;
+
+                checkpoint(map);
+
+                busy = true;
+
+                enableShield();
+
+                try {
+                    await refreshCycle(map);
+
+                } finally {
+                    disableShield();
+                    clearPath();
+
+                    busy = false;
+                }
+
+                nextRefresh =
+                    Date.now() + C.interval * 60000;
+
+                while (
+                    !cancelled &&
+                    Date.now() < nextRefresh
+                ) {
+                    if (currentMap !== map) {
+                        throw new Error(tr('mapChanged'));
+                    }
+
+                    status('next', {
+                        time: countdown(
+                            nextRefresh - Date.now()
+                        )
+                    });
+
+                    await sleep(500);
+                }
+
+                nextRefresh = null;
+            }
+
+        } catch (e) {
+            if (!cancelled) {
+                status('error', {
+                    error: e.message
+                });
+
+                log('monitor_error', e.message);
+            }
+
+        } finally {
+            running = false;
+            busy = false;
+            nextRefresh = null;
+
+            disableShield();
+            clearPath();
+
+            saveDB();
+
+            if (cancelled) status('stopped');
+
+            render(true);
+        }
+    }
+
+    function stop() {
+        cancelled = true;
+
+        nextRefresh = null;
+
+        status('stopped');
+    }
+
+    function countdown(ms) {
+        const s = Math.max(
+            0,
+            Math.ceil(ms / 1000)
+        );
+
+        return (
+            String(Math.floor(s / 60)).padStart(2, '0') +
+            ':' +
+            String(s % 60).padStart(2, '0')
+        );
+    }
+
+    // ========================================
+    // HEALTH CLASSIFICATION
+    // ========================================
+
+    function stateOf(p) {
+        if (p.locationStatus === 'absent') return 'absent';
+        if (p.locationStatus === 'missing') return 'missing';
+
+        if (p.health == null) return 'unknown';
+
+        if (
+            !p.wallObservedAt ||
+            Date.now() - Date.parse(p.wallObservedAt) >
+                C.staleMinutes * 60000
+        ) return 'stale';
+
+        if (p.health === 0) return 'destroyed';
+
+        if (p.health <= C.critical * 100) {
+            return 'criticalState';
+        }
+
+        if (p.health < MAX_HP) return 'damaged';
+
+        return 'healthy';
+    }
+
+    function colorOf(state) {
+        return {
+            healthy: '#4ade80',
+            damaged: '#fbbf24',
+            criticalState: '#f87171',
+            destroyed: '#ef4444',
+            missing: '#fb923c',
+            absent: '#94a3b8',
+            stale: '#94a3b8',
+            unknown: '#94a3b8'
+        }[state] || '#94a3b8';
+    }
+
+    function wallText(p) {
+        return [
+            p.username,
+
+            p.level != null
+                ? `${tr('level')}${p.level}`
+                : '',
+
+            p.health != null
+                ? `HP:${p.health / 100}%`
+                : 'HP:?',
+
+            located(p)
+                ? `X:${p.x} Y:${p.y}`
+                : 'X:? Y:?',
+
+            tr(stateOf(p))
+        ].filter(Boolean).join(' | ');
+    }
+
+    function exportText() {
+        return [
+            '━━━━━━━━━━━━━━━━━━━━━━',
+            tr('title'),
+            date(now()),
+            '━━━━━━━━━━━━━━━━━━━━━━',
+
+            ...watchedPlayers().map(wallText),
+
+            '━━━━━━━━━━━━━━━━━━━━━━'
+        ].join('\n');
+    }
+
+    function report() {
+        return {
+            version: VERSION,
+            language: lang,
+            mapId: currentMap,
+
+            running,
+            busy,
+            cancelled,
+
+            position,
+            captureActive: captureActive(),
+            shieldActive,
+
+            config: { ...C },
+
+            trainedCharacters: Object.keys(templates),
+
+            templateCounts: Object.fromEntries(
+                Object.entries(templates).map(
+                    ([k, v]) => [k, v.length]
+                )
+            ),
+
+            missingTemplates: missingTemplates(),
+
+            phase: tr(phaseKey, phaseArgs),
+
+            pending,
+            nextRefresh,
+            lastRefresh,
+
+            stats: { ...stats },
+
+            coverage: fullRun
+                ? coverage()
+                : lastCoverage,
+
+            guildDirectory:
+                Object.fromEntries(guilds),
+
+            watchedPlayers:
+                watchedPlayers().map(p => ({
+                    ...p,
+                    percent:
+                        p.health == null
+                            ? null
+                            : p.health / 100,
+                    monitorState: stateOf(p)
+                })),
+
+            events: dbFor()?.events || []
+        };
+    }
+
+    async function copy(text) {
+        try {
+            await navigator.clipboard.writeText(text);
+
+            status('copied');
+
+        } catch {
+            prompt(tr('copy'), text);
+        }
+    }
+
+    // ========================================
+    // USER INTERFACE HELPERS
+    // ========================================
+
+    function el(tag, text = '', css = '') {
+        const n = document.createElement(tag);
+
+        n.textContent = text;
+        n.style.cssText = css;
+
+        return n;
+    }
+
+    function label(key) {
+        const n = el('div', tr(key), `
+            color:#94a3b8;
+            font-size:11px;
+            margin-top:5px;
+        `);
+
+        n.dataset.i18n = key;
+
+        return n;
+    }
+
+    function section(key) {
+        const n = label(key);
+
+        n.style.cssText = `
+            color:#7dd3fc;
+            font-weight:bold;
+            font-size:11px;
+            margin-top:12px;
+            padding-top:8px;
+            border-top:1px solid #334155;
+        `;
+
+        return n;
+    }
+
+    function button(key, action, color = '#334155') {
+        const n = el('button', tr(key), `
+            flex:1;
+            padding:7px;
+            background:${color};
+            color:#fff;
+            border:1px solid #475569;
+            border-radius:4px;
+            font-size:11px;
+            cursor:pointer;
+        `);
+
+        n.dataset.i18n = key;
+        n.onclick = action;
+
+        return n;
+    }
+
+    function row(...children) {
+        const n = el('div', '', `
+            display:flex;
+            align-items:center;
+            gap:5px;
+            margin-top:5px;
+        `);
+
+        n.append(...children);
+
+        return n;
+    }
+
+    function info(text = '') {
+        return el('div', text, `
+            color:#94a3b8;
+            font-size:11px;
+            line-height:16px;
+            white-space:pre-wrap;
+            overflow-wrap:anywhere;
+        `);
+    }
+
+    function field(type = 'text', placeholder = '') {
+        const n = el('input', '', `
+            width:100%;
+            min-width:0;
+            box-sizing:border-box;
+            background:#020617;
+            color:#fff;
+            border:1px solid #475569;
+            border-radius:4px;
+            padding:7px;
+            margin-top:4px;
+        `);
+
+        n.type = type;
+        n.placeholder = placeholder;
+
+        return n;
+    }
+
+    function setting(parent, key, min, max, step = 1) {
+        const f = field('number');
+
+        f.min = min;
+        f.max = max;
+        f.step = step;
+        f.value = C[key];
+
+        f.style.width = '88px';
+
+        const l = label(key);
+        l.style.flex = '1';
+
+        f.onchange = () => {
+            const value = Number(f.value);
+
+            if (
+                busy ||
+                running ||
+                !Number.isFinite(value) ||
+                value < min ||
+                value > max
+            ) {
+                f.value = C[key];
+                return;
+            }
+
+            const old = C[key];
+
+            C[key] = value;
+
+            if (
+                C.right <= C.left ||
+                C.bottom <= C.top ||
+                C.cropX + C.cropWidth > 100 ||
+                C.cropY + C.cropHeight > 100 ||
+                C.minChunkX > C.maxChunkX ||
+                C.minChunkY > C.maxChunkY
+            ) {
+                C[key] = old;
+                f.value = old;
+                return;
+            }
+
+            if (
+                [
+                    'minChunkX',
+                    'maxChunkX',
+                    'minChunkY',
+                    'maxChunkY'
+                ].includes(key)
+            ) {
+                C.verifiedMapId = null;
+            }
+
+            save();
+            updateOverlay();
+            render(true);
+        };
+
+        ui.settingsInputs.push(f);
+
+        parent.appendChild(row(l, f));
+    }
+
+    function checkSetting(parent, key) {
+        const n = el('input');
+
+        n.type = 'checkbox';
+        n.checked = !!C[key];
+
+        n.onchange = () => {
+            if (busy || running) {
+                n.checked = !!C[key];
+                return;
+            }
+
+            C[key] = n.checked;
+
+            save();
+            updateOverlay();
+        };
+
+        ui.settingsInputs.push(n);
+
+        parent.appendChild(
+            row(n, label(key))
+        );
+    }
+
+    // ========================================
+    // PLAYER CARDS
+    // ========================================
+
+    function playerCard(p) {
+        const state = stateOf(p);
+        const color = colorOf(state);
+
+        const card = el('div', '', `
+            background:#1e293b;
+            border-radius:5px;
+            padding:8px;
+            margin-top:5px;
+            border-left:3px solid ${color};
+        `);
+
+        const name = el(
+            'div',
+            p.username,
+            'flex:1;font-weight:bold;overflow-wrap:anywhere;'
+        );
+
+        const hp = el(
+            'div',
+
+            p.health == null
+                ? '—'
+                : `${p.health / 100}%`,
+
+            `color:${color};font-weight:bold;`
+        );
+
+        const bar = el('div', '', `
+            background:#334155;
+            height:8px;
+            border-radius:5px;
+            overflow:hidden;
+            margin-top:6px;
+        `);
+
+        bar.appendChild(el('div', '', `
+            height:100%;
+            width:${(p.health || 0) / 100}%;
+            background:${color};
+        `));
+
+        const detail = info([
+            `${tr(state)} | ${p.health ?? '?'} / ${MAX_HP} HP`,
+
+            located(p)
+                ? `X:${p.x} Y:${p.y}`
+                : 'X:? Y:?',
+
+            `${tr('guild')}: ${guildName(p.clanId) || '—'}`,
+
+            `${tr('observed')}: ${date(p.wallObservedAt)}`,
+
+            `${tr('updated')}: ${date(p.wallUpdatedAt)}`,
+
+            `${tr('version')}: ${p.wallVersion ?? '—'}`
+        ].join('\n'));
+
+        const latest = p.history?.at(-1);
+
+        if (latest) {
+            detail.textContent +=
+                '\n' +
+                `${tr(latest.type)}: ` +
+                `${latest.previousHealth / 100}% → ` +
+                `${latest.health / 100}%`;
+        }
+
+        const goTo = button(
+            'goTo',
+            () => operation(async map => {
+                await calibrate(map);
+
+                await navigateTo(
+                    p.x,
+                    p.y,
+                    map
+                );
+            }),
+            '#1d4ed8'
+        );
+
+        goTo.disabled =
+            busy || running || !located(p);
+
+        card.append(
+            row(name, hp),
+            bar,
+            detail,
+
+            row(
+                button('copy', () => copy(wallText(p))),
+                goTo
+            )
+        );
+
+        return card;
+    }
+
+    // ========================================
+    // COVERAGE VISUALIZATION
+    // ========================================
+
+
+// ========================================
+// COVERAGE & MONITORED WALL MAPS
+// ========================================
+
+function renderCoverage() {
+    if (!ui || !ui.coverage) return;
+
+    const red = '#dc2626';
+    const blue = '#3b82f6';
+    const empty = '#334155';
+
+    const ru = lang === 'RU';
+
+    const t = (en, russian) =>
+        lang === 'RU' ? russian : en;
+
+    const cols =
+        C.maxChunkX - C.minChunkX + 1;
+
+    const rows =
+        C.maxChunkY - C.minChunkY + 1;
+
+    const size = Math.min(
+        12,
+        300 / Math.max(cols, rows)
+    );
+
+    const width = Math.ceil(cols * size + 2);
+    const height = Math.ceil(rows * size + 2);
+
+    // ========================================
+    // CREATE SECOND MAP ONCE
+    // ========================================
+
+    if (!ui.monitoredMap) {
+        const container = el('div', '', `
+            margin-top:12px;
+            padding-top:8px;
+            border-top:1px solid #334155;
+        `);
+
+        const heading = el('div', '', `
+            color:#7dd3fc;
+            font-weight:bold;
+            font-size:11px;
+        `);
+
+        const summary = info();
+
+        const map = el('canvas', '', `
+            display:block;
+            max-width:100%;
+            margin:8px auto;
+            cursor:default;
+        `);
+
+        const legend = el('div', '', `
+            display:flex;
+            flex-direction:column;
+            gap:5px;
+            margin-top:6px;
+        `);
+
+        const details = el('div', '', `
+            background:#1e293b;
+            border:1px solid #475569;
+            border-radius:5px;
+            padding:8px;
+            margin-top:8px;
+            font-size:11px;
+            line-height:17px;
+            white-space:pre-wrap;
+            overflow-wrap:anywhere;
+            min-height:20px;
+        `);
+
+        const hint = info();
+
+        container.append(
+            heading,
+            summary,
+            map,
+            legend,
+            details,
+            hint
+        );
+
+        ui.coverage.after(container);
+
+        ui.monitoredMap = {
+            container,
+            heading,
+            summary,
+            canvas: map,
+            legend,
+            details,
+            hint,
+
+            groups: new Map(),
+            geometry: null,
+
+            hoveredKey: null,
+            signature: null,
+            mapId: null
+        };
+
+        // ====================================
+        // CONVERT MOUSE POSITION TO SECTOR
+        // ====================================
+
+        function getSector(event) {
+            const m = ui.monitoredMap;
+            const g = m.geometry;
+
+            if (!g) return null;
+
+            const r =
+                m.canvas.getBoundingClientRect();
+
+            if (!r.width || !r.height) {
+                return null;
+            }
+
+            const px =
+                (event.clientX - r.left) *
+                m.canvas.width / r.width;
+
+            const py =
+                (event.clientY - r.top) *
+                m.canvas.height / r.height;
+
+            const col =
+                Math.floor((px - 1) / g.size);
+
+            const row =
+                Math.floor((py - 1) / g.size);
+
+            if (
+                col < 0 ||
+                row < 0 ||
+                col >= g.cols ||
+                row >= g.rows
+            ) {
+                return null;
+            }
+
+            return {
+                x: g.minX + col,
+                y: g.maxY - row
+            };
+        }
+
+        // ====================================
+        // SECTOR DETAILS
+        // ====================================
+
+        function showSector(key) {
+            const m = ui.monitoredMap;
+
+            const group = m.groups.get(key);
+
+            if (!group) {
+                m.hoveredKey = null;
+
+                m.details.textContent = t(
+                    'Hover over a blue square to view monitored players.',
+                    'Наведите курсор на синий квадрат для просмотра игроков.'
+                );
+
+                m.canvas.style.cursor = 'default';
+
+                return;
+            }
+
+            m.hoveredKey = key;
+
+            const players = [...group.players].sort(
+                (a, b) =>
+                    (a.health ?? Infinity) -
+                    (b.health ?? Infinity) ||
+                    String(a.username).localeCompare(
+                        String(b.username)
+                    )
+            );
+
+            const lines = [
+                `${t('Sector', 'Сектор')}: ${group.x},${group.y}`,
+                `${t('Monitored players', 'Игроков')}: ${players.length}`,
+                '━━━━━━━━━━━━━━━━━━'
+            ];
+
+            for (const p of players) {
+                const hp =
+                    p.health == null
+                        ? t('Unknown', 'Неизвестно')
+                        : `${p.health / 100}%`;
+
+                lines.push(
+                    `${p.username} | HP: ${hp}`
+                );
+
+                lines.push(
+                    `X:${p.x ?? '?'} Y:${p.y ?? '?'}`
+                );
+
+                lines.push(
+                    tr(stateOf(p))
+                );
+
+                lines.push('');
+            }
+
+            m.details.textContent =
+                lines.join('\n').trim();
+
+            m.canvas.style.cursor =
+                busy || running
+                    ? 'not-allowed'
+                    : 'pointer';
+        }
+
+        ui.monitoredMap.showSector = showSector;
+
+        map.addEventListener('pointermove', event => {
+            const sector = getSector(event);
+
+            if (!sector) {
+                showSector(null);
+                return;
+            }
+
+            const key =
+                keyOf(sector.x, sector.y);
+
+            if (
+                key !== ui.monitoredMap.hoveredKey
+            ) {
+                showSector(key);
+            }
+        });
+
+        map.addEventListener('pointerleave', () => {
+            showSector(null);
+        });
+
+        // ====================================
+        // CLICK SECTOR TO NAVIGATE
+        // ====================================
+
+        map.addEventListener('click', async event => {
+            event.preventDefault();
+            event.stopPropagation();
+
+            if (busy || running) return;
+
+            const sector = getSector(event);
+
+            if (!sector) return;
+
+            const m = ui.monitoredMap;
+
+            if (
+                !currentMap ||
+                m.mapId !== currentMap
+            ) return;
+
+            const group = m.groups.get(
+                keyOf(sector.x, sector.y)
+            );
+
+            if (!group?.players.length) return;
+
+            const candidates =
+                group.players.filter(located);
+
+            if (!candidates.length) return;
+
+            // Prefer a located player over a
+            // missing player's last known position.
+            candidates.sort((a, b) => {
+                const missingA =
+                    ['missing', 'absent'].includes(
+                        a.locationStatus
+                    ) ? 1 : 0;
+
+                const missingB =
+                    ['missing', 'absent'].includes(
+                        b.locationStatus
+                    ) ? 1 : 0;
+
+                return missingA - missingB ||
+                    (a.health ?? Infinity) -
+                    (b.health ?? Infinity);
+            });
+
+            const target = candidates[0];
+
+            await operation(async mapId => {
+                await calibrate(mapId);
+
+                return navigateTo(
+                    target.x,
+                    target.y,
+                    mapId
+                );
+            });
+        });
+
+        // ====================================
+        // RED COVERAGE LEGEND
+        // ====================================
+
+        ui.scanCoverageLegend = info();
+
+        ui.coverage.before(
+            ui.scanCoverageLegend
+        );
+    }
+
+    // ========================================
+    // RED MAP: FULL SCAN COVERAGE
+    // ========================================
+
+    const activeRun =
+        fullRun?.map === currentMap
+            ? fullRun
+            : null;
+
+    const previousCoverage =
+        lastCoverage?.map === currentMap
+            ? lastCoverage
+            : null;
+
+    const data = activeRun
+        ? [...activeRun.chunks.keys()]
+        : previousCoverage?.chunks || [];
+
+    const captured = new Set(data);
+
+    const scanSignature = JSON.stringify({
+        map: currentMap,
+        cols,
+        rows,
+        minX: C.minChunkX,
+        maxY: C.maxChunkY,
+        data
+    });
+
+    if (ui.scanMapSignature !== scanSignature) {
+        ui.scanMapSignature = scanSignature;
+
+        const c = ui.coverage;
+
+        c.width = width;
+        c.height = height;
+
+        const ctx = c.getContext('2d');
+
+        for (
+            let y = C.minChunkY;
+            y <= C.maxChunkY;
+            y++
+        ) {
+            for (
+                let x = C.minChunkX;
+                x <= C.maxChunkX;
+                x++
+            ) {
+                const key = keyOf(x, y);
+
+                ctx.fillStyle = captured.has(key)
+                    ? red
+                    : empty;
+
+                ctx.fillRect(
+                    (x - C.minChunkX) * size + 1,
+                    (C.maxChunkY - y) * size + 1,
+                    size - 1,
+                    size - 1
+                );
+            }
+        }
+    }
+
+    ui.scanCoverageLegend.textContent = t(
+        '🟥 Scanned | ◾ Unscanned',
+        '🟥 Просканировано | ◾ Не просканировано'
+    );
+
+    const cov = activeRun
+        ? coverage(activeRun)
+        : previousCoverage;
+
+    ui.coverageInfo.textContent = cov
+        ? `${cov.captured}/${cov.total} | ${cov.percent.toFixed(1)}%`
+        : '—';
+
+    // ========================================
+    // BLUE MAP: MONITORED WALL SECTORS
+    // ========================================
+
+    const m = ui.monitoredMap;
+
+    m.mapId = currentMap;
+
+    m.geometry = {
+        size,
+        cols,
+        rows,
+        minX: C.minChunkX,
+        maxY: C.maxChunkY
+    };
+
+    const players = watchedPlayers();
+
+    const groups = new Map();
+
+    let unknownSectors = 0;
+    let outsideSectors = 0;
+
+    for (const p of players) {
+        // Only use confirmed native sector
+        // coordinates, never estimated ones.
+        if (
+            !Number.isInteger(p.chunkX) ||
+            !Number.isInteger(p.chunkY)
+        ) {
+            unknownSectors++;
+            continue;
+        }
+
+        const x = p.chunkX;
+        const y = p.chunkY;
+
+        if (
+            x < C.minChunkX ||
+            x > C.maxChunkX ||
+            y < C.minChunkY ||
+            y > C.maxChunkY
+        ) {
+            outsideSectors++;
+            continue;
+        }
+
+        const key = keyOf(x, y);
+
+        if (!groups.has(key)) {
+            groups.set(key, {
+                x,
+                y,
+                players: [],
+                present: 0,
+                missing: 0
+            });
+        }
+
+        const group = groups.get(key);
+
+        group.players.push(p);
+
+        if (
+            ['missing', 'absent'].includes(
+                p.locationStatus
+            )
+        ) {
+            group.missing++;
+        } else {
+            group.present++;
+        }
+    }
+
+    m.groups = groups;
+
+    const confirmedCount =
+        [...groups.values()].filter(
+            g => g.present > 0
+        ).length;
+
+    const missingCount =
+        [...groups.values()].filter(
+            g => g.present === 0 &&
+                 g.missing > 0
+        ).length;
+
+    m.heading.textContent = t(
+        'MONITORED WALL SECTORS',
+        'СЕКТОРЫ НАБЛЮДАЕМЫХ СТЕН'
+    );
+
+    m.summary.textContent = [
+        `${t('Monitored players', 'Игроков')}: ${players.length}`,
+
+        `${t('Occupied sectors', 'Занятых секторов')}: ${confirmedCount}`,
+
+        `${t('Last known sectors', 'Последних известных секторов')}: ${missingCount}`,
+
+        `${t('Unknown sectors', 'Неизвестных секторов')}: ${unknownSectors}`,
+
+        outsideSectors
+            ? `${t('Outside configured bounds', 'За пределами границ')}: ${outsideSectors}`
+            : ''
+    ].filter(Boolean).join('\n');
+
+    m.hint.textContent = busy || running
+        ? t(
+            'Stop automatic monitoring before navigating manually.',
+            'Остановите мониторинг перед ручной навигацией.'
+        )
+        : t(
+            'Click a blue square to navigate to its players.',
+            'Нажмите на синий квадрат для перехода к игрокам.'
+        );
+
+    // ========================================
+    // BLUE MAP LEGEND
+    // ========================================
+
+    if (m.legendLanguage !== lang) {
+        m.legendLanguage = lang;
+
+        m.legend.replaceChildren();
+
+        const items = [
+            {
+                color: blue,
+                outlined: false,
+                text: t(
+                    'Monitored sector',
+                    'Наблюдаемый сектор'
+                )
+            },
+            {
+                color: blue,
+                outlined: true,
+                text: t(
+                    'Missing players — last known sector',
+                    'Пропавшие игроки — последний сектор'
+                )
+            },
+            {
+                color: empty,
+                outlined: false,
+                text: t(
+                    'Unmonitored sector',
+                    'Ненаблюдаемый сектор'
+                )
+            }
+        ];
+
+        for (const item of items) {
+            const square = el('div', '', `
+                width:11px;
+                height:11px;
+                flex-shrink:0;
+                box-sizing:border-box;
+                background:${item.outlined ? 'transparent' : item.color};
+                border:2px solid ${item.color};
+            `);
+
+            const text = info(item.text);
+
+            const r = row(square, text);
+
+            r.style.marginTop = '0';
+
+            m.legend.appendChild(r);
+        }
+    }
+
+    // ========================================
+    // DRAW BLUE MAP
+    // ========================================
+
+    const signature = JSON.stringify({
+        map: currentMap,
+        cols,
+        rows,
+        minX: C.minChunkX,
+        maxY: C.maxChunkY,
+
+        groups: [...groups.entries()].map(
+            ([key, group]) => [
+                key,
+                group.present,
+                group.missing
+            ]
+        )
+    });
+
+    if (m.signature !== signature) {
+        m.signature = signature;
+
+        const c = m.canvas;
+
+        c.width = width;
+        c.height = height;
+
+        const ctx = c.getContext('2d');
+
+        for (
+            let y = C.minChunkY;
+            y <= C.maxChunkY;
+            y++
+        ) {
+            for (
+                let x = C.minChunkX;
+                x <= C.maxChunkX;
+                x++
+            ) {
+                const key = keyOf(x, y);
+
+                const group = groups.get(key);
+
+                const px =
+                    (x - C.minChunkX) * size + 1;
+
+                const py =
+                    (C.maxChunkY - y) * size + 1;
+
+                ctx.fillStyle = group?.present
+                    ? blue
+                    : empty;
+
+                ctx.fillRect(
+                    px,
+                    py,
+                    size - 1,
+                    size - 1
+                );
+
+                // Outline sectors containing
+                // only missing players.
+                if (
+                    group &&
+                    group.present === 0 &&
+                    group.missing > 0
+                ) {
+                    ctx.strokeStyle = blue;
+                    ctx.lineWidth = 1.5;
+
+                    ctx.strokeRect(
+                        px + 1,
+                        py + 1,
+                        Math.max(1, size - 3),
+                        Math.max(1, size - 3)
+                    );
+                }
+
+                // Mark mixed sectors containing
+                // both present and missing players.
+                if (
+                    group?.present > 0 &&
+                    group?.missing > 0
+                ) {
+                    ctx.fillStyle = '#bfdbfe';
+
+                    ctx.fillRect(
+                        px + size - 4,
+                        py + 1,
+                        2,
+                        2
+                    );
+                }
+            }
+        }
+    }
+
+    // Refresh hovered health details when
+    // new native wall data is received.
+    m.showSector(m.hoveredKey);
+}
+
+
+    // ========================================
+    // UI RENDERING
+    // ========================================
+
+    function render(force = false) {
+        if (!ui) return;
+
+        const locked = busy || running;
+
+        ui.status.textContent =
+            tr(phaseKey, phaseArgs);
+
+        ui.captureState.textContent =
+            tr(
+                captureActive()
+                    ? 'captureActive'
+                    : 'captureRequired'
+            );
+
+        ui.shieldState.textContent =
+            shieldActive ? tr('shield') : '';
+
+        ui.position.textContent =
+            position
+                ? `X:${position.x} Y:${position.y}`
+                : 'X:— Y:—';
+
+        ui.start.disabled = locked;
+        ui.stop.disabled = !locked;
+        ui.refresh.disabled = locked;
+        ui.fullScan.disabled = locked;
+        ui.add.disabled = locked;
+        ui.type.disabled = locked;
+        ui.query.disabled = locked;
+
+        for (const f of ui.settingsInputs) {
+            f.disabled = locked;
+        }
+
+        ui.verify.checked =
+            !!currentMap &&
+            C.verifiedMapId === currentMap;
+
+        ui.trainingStatus.textContent =
+            missingTemplates().length
+                ? tr('untrained', {
+                    chars: missingTemplates().join(', ')
+                })
+                : tr('trained');
+
+        ui.stats.textContent = [
+            `Map: ${currentMap || '—'}`,
+            `${tr('last')}: ${date(lastRefresh)}`,
+            `${tr('responses')}: ${stats.responses}`,
+            `${tr('wallUpdates')}: ${stats.wallUpdates}`,
+            `${tr('damageEvents')}: ${stats.damageEvents}`,
+            `${tr('repairEvents')}: ${stats.repairEvents}`,
+            `${tr('targeted')}: ${stats.targetedRefreshes}`,
+            `${tr('fullScans')}: ${stats.fullScans}`,
+            `${tr('errors')}: ${stats.errors}`,
+            tr('knownGuilds', { n: guilds.size })
+        ].join('\n');
+
+        const players = watchedPlayers();
+
+        const counts = {};
+
+        for (const p of players) {
+            const state = stateOf(p);
+
+            counts[state] =
+                (counts[state] || 0) + 1;
+        }
+
+        ui.summary.textContent = [
+            'healthy',
+            'damaged',
+            'criticalState',
+            'destroyed',
+            'missing',
+            'absent',
+            'stale',
+            'unknown'
+        ].map(
+            key => `${tr(key)}: ${counts[key] || 0}`
+        ).join(' | ');
+
+        const signature = JSON.stringify({
+            lang,
+            locked,
+            map: currentMap,
+
+            watchlist: C.watchlist,
+
+            players: players.map(p => [
+                p.userId,
+                p.username,
+                p.health,
+                p.x,
+                p.y,
+                p.wallObservedAt,
+                p.wallVersion,
+                stateOf(p)
+            ]),
+
+            guilds: guilds.size
+        });
+
+        if (
+            force ||
+            signature !== renderSignature
+        ) {
+            renderSignature = signature;
+
+            ui.watchlist.replaceChildren();
+            ui.players.replaceChildren();
+            ui.events.replaceChildren();
+
+            for (const w of C.watchlist) {
+                const name = info(
+                    `${w.type === 'guild' ? guildName(w.id) : w.name}\n` +
+                    `${tr(w.type)} | ID:${w.id}`
+                );
+
+                name.style.flex = '1';
+
+                const remove = button(
+                    'remove',
+                    () => removeWatch(w.type, w.id),
+                    '#7f1d1d'
+                );
+
+                remove.disabled = locked;
+
+                ui.watchlist.appendChild(
+                    row(name, remove)
+                );
+            }
+
+            for (const p of players) {
+                ui.players.appendChild(
+                    playerCard(p)
+                );
+            }
+
+            if (!players.length) {
+                ui.players.appendChild(
+                    label('noData')
+                );
+            }
+
+            const events = (dbFor()?.events || [])
+                .filter(isWatched)
+                .slice(-30)
+                .reverse();
+
+            for (const e of events) {
+                const item = info(
+                    `${e.username} | ${tr(e.type)}\n` +
+                    `${e.previousHealth / 100}% → ${e.health / 100}%\n` +
+                    `X:${e.x} Y:${e.y}\n` +
+                    date(e.time)
+                );
+
+                item.style.borderLeft =
+                    `3px solid ${e.delta < 0 ? '#f87171' : '#4ade80'}`;
+
+                item.style.padding = '6px';
+
+                ui.events.appendChild(item);
+            }
+
+            if (!events.length) {
+                ui.events.appendChild(
+                    label('noEvents')
+                );
+            }
+        }
+
+        renderCoverage();
+    }
+
+    function toggleLanguage() {
+        lang = lang === 'EN' ? 'RU' : 'EN';
+
+        store(LANGUAGE_KEY, lang);
+
+        ui.lang.textContent =
+            lang === 'RU' ? '🇷🇺 RU' : '🇬🇧 EN';
+
+        for (const n of ui.root.querySelectorAll('[data-i18n]')) {
+            n.textContent = tr(n.dataset.i18n);
+        }
+
+        ui.query.placeholder = tr('query');
+        ui.trainX.placeholder = tr('actualX');
+        ui.trainY.placeholder = tr('actualY');
+
+        render(true);
+    }
+
+    // ========================================
+    // CREATE UI
+    // ========================================
+
+    function createUI() {
+        const host = el('div', '', `
+            position:fixed !important;
+            top:80px;
+            right:15px;
+            width:350px !important;
+            max-width:calc(100vw - 20px);
+            z-index:2147483647 !important;
+        `);
+
+        document.body.appendChild(host);
+
+        const root = host.attachShadow({
+            mode: 'open'
+        });
+
+        const panel = el('div', '', `
+            background:#111827;
+            color:#e2e8f0;
+            font-family:Arial,sans-serif;
+            font-size:12px;
+            border:1px solid #475569;
+            border-radius:8px;
+            padding:10px;
+            max-height:80vh;
+            overflow:auto;
+        `);
+
+        const title = label('title');
+
+        title.style.flex = '1';
+        title.style.color = '#7dd3fc';
+        title.style.fontWeight = 'bold';
+
+        const langButton = el(
+            'button',
+            lang === 'RU' ? '🇷🇺 RU' : '🇬🇧 EN'
+        );
+
+        langButton.onclick = toggleLanguage;
+
+        const body = el('div');
+
+        const collapse = el('button', '−');
+
+        collapse.onclick = () => {
+            const hidden =
+                body.style.display === 'none';
+
+            body.style.display =
+                hidden ? 'block' : 'none';
+
+            collapse.textContent =
+                hidden ? '−' : '+';
+        };
+
+        const state = el(
+            'div',
+            tr('ready'),
+            'color:#fbbf24;white-space:pre-wrap;margin-top:8px;'
+        );
+
+        const captureState = info();
+        const shieldState = info();
+
+        shieldState.style.color = '#4ade80';
+
+        const pos = el(
+            'div',
+            'X:— Y:—',
+            'font-size:21px;font-weight:bold;'
+        );
+
+        const startButton = button(
+            'start',
+            start,
+            '#166534'
+        );
+
+        const stopButton = button(
+            'stop',
+            stop,
+            '#7f1d1d'
+        );
+
+        const refresh = button(
+            'refresh',
+            refreshNow,
+            '#1d4ed8'
+        );
+
+        const fullScan = button(
+            'fullScan',
+
+            () => operation(
+                map => fullMapScan(map, true)
+            )
+        );
+
+        const type = el('select', '', `
+            width:100%;
+            padding:7px;
+            background:#020617;
+            color:#fff;
+            border:1px solid #475569;
+        `);
+
+        for (const key of [
+            'guildName',
+            'guildId',
+            'playerName',
+            'playerId'
+        ]) {
+            const o = el('option', tr(key));
+
+            o.value = key;
+            o.dataset.i18n = key;
+
+            type.appendChild(o);
+        }
+
+        const query = field('text', tr('query'));
+
+        const add = button('add', () => {
+            if (addWatch(type.value, query.value)) {
+                query.value = '';
+            }
+        }, '#166534');
+
+        query.onkeydown = e => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                add.click();
+            }
+        };
+
+        const watchlist = el('div');
+        const summary = info();
+
+        const players = el('div', '', `
+            max-height:350px;
+            overflow:auto;
+        `);
+
+        const events = el('div', '', `
+            max-height:180px;
+            overflow:auto;
+        `);
+
+        const coverageCanvas = el('canvas', '', `
+            display:block;
+            max-width:100%;
+            margin:8px auto;
+        `);
+
+        const coverageInfo = info();
+
+        const settingsPanel = el('div');
+
+        settingsPanel.style.display = 'none';
+
+        const settingsToggle = button(
+            'settings',
+
+            () => {
+                settingsPanel.style.display =
+                    settingsPanel.style.display === 'none'
+                        ? 'block'
+                        : 'none';
+            }
+        );
+
+        const trainingStatus = info();
+
+        const previewCanvas = el(
+            'canvas',
+            '',
+            'width:100%;margin-top:5px;'
+        );
+
+        const trainX = field('number', tr('actualX'));
+        const trainY = field('number', tr('actualY'));
+
+        const statsBox = info();
+
+        const verify = el('input');
+
+        verify.type = 'checkbox';
+
+        ui = {
+            host,
+            root,
+            lang: langButton,
+            status: state,
+            position: pos,
+            captureState,
+            shieldState,
+
+            start: startButton,
+            stop: stopButton,
+            refresh,
+            fullScan,
+
+            type,
+            query,
+            add,
+            watchlist,
+            summary,
+            players,
+            events,
+
+            coverage: coverageCanvas,
+            coverageInfo,
+
+            settings: settingsPanel,
+            settingsInputs: [],
+
+            trainingStatus,
+            preview: previewCanvas,
+            trainX,
+            trainY,
+
+            verify,
+            stats: statsBox
+        };
+
+        // Monitoring settings
+
+        setting(settingsPanel, 'interval', 1, 1440);
+        setting(settingsPanel, 'critical', 1, 100);
+        setting(settingsPanel, 'staleMinutes', 1, 1440);
+
+        checkSetting(settingsPanel, 'recovery');
+
+        setting(
+            settingsPanel,
+            'recoveryCooldown',
+            1, 1440
+        );
+
+        // Coordinate capture controls
+
+        const enable = button(
+            'enableCapture',
+            () => operation(
+                () => enableCapture(),
+                false
+            ),
+            '#1d4ed8'
+        );
+
+        const read = button(
+            'readPosition',
+            () => operation(
+                () => readPosition(
+                    performance.now(),
+                    false
+                )
+            )
+        );
+
+        const zoom = button(
+            'calibrate',
+            () => operation(calibrate)
+        );
+
+        const disable = button(
+            'disableCapture',
+            stopCapture
+        );
+
+        ui.settingsInputs.push(
+            enable, read, zoom, disable
+        );
+
+        settingsPanel.append(
+            section('training'),
+            trainingStatus,
+            row(enable, disable),
+            row(read, zoom),
+            previewCanvas
+        );
+
+        const previewButton = button(
+            'preview',
+            () => operation(preview)
+        );
+
+        const trainButton = button(
+            'train',
+            () => operation(
+                () => train(
+                    trainX.value,
+                    trainY.value
+                )
+            )
+        );
+
+        ui.settingsInputs.push(
+            previewButton,
+            trainButton,
+            trainX,
+            trainY
+        );
+
+        settingsPanel.append(
+            row(previewButton),
+            row(trainX, trainY),
+            row(trainButton)
+        );
+
+        // Manual movement controls
+
+        settingsPanel.appendChild(
+            section('manual')
+        );
+
+        for (const [a, b] of [
+            [
+                ['X+', 210, 0],
+                ['X-', -210, 0]
+            ],
+            [
+                ['Y+', 0, 210],
+                ['Y-', 0, -210]
+            ]
+        ]) {
+            const buttons = [a, b].map(
+                ([name, dx, dy]) => {
+                    const n = button(
+                        name,
+
+                        () => operation(async map => {
+                            await readPosition();
+
+                            await move(
+                                dx,
+                                dy,
+                                C.navigationMultiplier,
+                                map
+                            );
+                        })
+                    );
+
+                    ui.settingsInputs.push(n);
+
+                    return n;
+                }
+            );
+
+            settingsPanel.appendChild(
+                row(...buttons)
+            );
+        }
+
+        // Safe area
+
+        settingsPanel.appendChild(
+            section('safeArea')
+        );
+
+        for (const args of [
+            ['left', 0, 90],
+            ['right', 10, 100],
+            ['top', 0, 90],
+            ['bottom', 10, 100],
+            ['padding', 0, 100],
+            ['diagonalRatio', 0.5, 5, 0.01]
+        ]) {
+            setting(settingsPanel, ...args);
+        }
+
+        checkSetting(settingsPanel, 'showSafeArea');
+        checkSetting(settingsPanel, 'showDragPath');
+
+        settingsPanel.appendChild(
+            section('movement')
+        );
+
+        for (const args of [
+            ['navigationMultiplier', 1, 5, 0.25],
+            ['scanningMultiplier', 1, 5, 0.25],
+            ['navigationStep', 20, 500],
+            ['horizontalGain', 0.001, 0.2, 0.0001],
+            ['scanStep', 10, 250],
+            ['rowSpacing', 10, 250],
+            ['settleDelay', 0, 2000],
+            ['networkQuiet', 0, 2000],
+            ['networkWait', 0, 5000],
+            ['wheelDelay', 5, 200],
+            ['zoomSettle', 50, 3000]
+        ]) {
+            setting(settingsPanel, ...args);
+        }
+
+        // Capture geometry
+
+        settingsPanel.appendChild(
+            section('captureSettings')
+        );
+
+        for (const args of [
+            ['cropX', 0, 95, 0.1],
+            ['cropY', 0, 95, 0.1],
+            ['cropWidth', 1, 50, 0.1],
+            ['cropHeight', 1, 30, 0.1],
+            ['threshold', 100, 255],
+            ['minSimilarity', 0.5, 1, 0.01],
+            ['minMargin', 0, 0.3, 0.005]
+        ]) {
+            setting(settingsPanel, ...args);
+        }
+
+        // Native boundaries
+
+        settingsPanel.append(
+            section('boundaries'),
+            label('boundsHelp')
+        );
+
+        for (const args of [
+            ['minChunkX', 0, 100],
+            ['maxChunkX', 0, 100],
+            ['minChunkY', 0, 100],
+            ['maxChunkY', 0, 100],
+            ['chunkSize', 10, 200]
+        ]) {
+            setting(settingsPanel, ...args);
+        }
+
+        verify.onchange = () => {
+            if (busy || running) return;
+
+            C.verifiedMapId =
+                verify.checked ? currentMap : null;
+
+            save();
+        };
+
+        ui.settingsInputs.push(verify);
+
+        settingsPanel.appendChild(
+            row(verify, label('verifyBounds'))
+        );
+
+        // Manual guild directory
+
+        settingsPanel.appendChild(
+            section('guildDirectory')
+        );
+
+        const mappingName = field(
+            'text',
+            tr('guildName')
+        );
+
+        const mappingId = field(
+            'text',
+            tr('guildId')
+        );
+
+        const saveGuild = button(
+            'saveGuild',
+
+            () => {
+                if (!/^[1-9]\d*$/.test(mappingId.value.trim())) {
+                    status('invalidId');
+                    return;
+                }
+
+                learnGuild(
+                    mappingId.value,
+                    mappingName.value,
+                    'manual'
+                );
+
+                saveGuilds();
+                render(true);
+            }
+        );
+
+        ui.settingsInputs.push(
+            mappingName,
+            mappingId,
+            saveGuild
+        );
+
+        settingsPanel.append(
+            mappingName,
+            mappingId,
+            row(saveGuild)
+        );
+
+        // Main interface
+
+        body.append(
+            label('passive'),
+            captureState,
+            shieldState,
+            state,
+            pos,
+
+            row(startButton, stopButton),
+            row(refresh, fullScan),
+
+            section('watchlist'),
+            type,
+            query,
+            row(add),
+            watchlist,
+
+            section('wallHealth'),
+            summary,
+            players,
+
+            row(button(
+                'copyReport',
+                () => copy(exportText())
+            )),
+
+            section('coverage'),
+            coverageInfo,
+            coverageCanvas,
+
+            section('events'),
+            events,
+
+            row(settingsToggle),
+            settingsPanel,
+
+            section('diagnostics'),
+            statsBox,
+
+            row(button(
+                'copyDiagnostic',
+                () => copy(
+                    JSON.stringify(report(), null, 2)
+                )
+            ))
+        );
+
+        panel.append(
+            row(title, langButton, collapse),
+            body
+        );
+
+        root.appendChild(panel);
+
+        for (const event of inputEvents) {
+            host.addEventListener(
+                event,
+                e => e.stopPropagation()
+            );
+        }
+
+        window.addEventListener(
+            'resize',
+            updateOverlay
+        );
+
+        render(true);
+
+        setInterval(render, 1000);
+    }
+
+    // ========================================
+    // PUBLIC API
+    // ========================================
+
+    window.HWA_WALL_MONITOR = {
+        version: VERSION,
+
+        config: C,
+
+        start,
+        stop,
+        refresh: refreshNow,
+
+        fullScan: () => operation(
+            map => fullMapScan(map, true)
+        ),
+
+        addWatch,
+        removeWatch,
+
+        players: watchedPlayers,
+
+        events: () => dbFor()?.events || [],
+
+        guilds: () =>
+            [...guilds.entries()].map(
+                ([id, g]) => ({ id, ...g })
+            ),
+
+        addGuild(id, name) {
+            learnGuild(id, name, 'manual');
+            saveGuilds();
+        },
+
+        enableCapture,
+
+        read: () => operation(
+            () => readPosition(
+                performance.now(),
+                false
+            )
+        ),
+
+        zoom: () => operation(calibrate),
+
+        navigateTo: (x, y) => operation(
+            async map => {
+                await calibrate(map);
+                return navigateTo(x, y, map);
+            }
+        ),
+
+        saveSettings: save,
+
+        report,
+        exportText,
+
+        get running() {
+            return running;
+        },
+
+        get refreshing() {
+            return busy;
+        },
+
+        get mapId() {
+            return currentMap;
+        },
+
+        get position() {
+            return position;
+        }
+    };
+
+    window.addEventListener('pagehide', () => {
+        cancelled = true;
+
+        disableShield();
+        clearPath();
+        stopCapture();
+
+        safeOverlay?.remove();
+
+        saveDB();
+    });
+
+    if (document.readyState === 'loading') {
+        document.addEventListener(
+            'DOMContentLoaded',
+            createUI,
+            { once: true }
+        );
+    } else {
+        createUI();
+    }
+
+})();
